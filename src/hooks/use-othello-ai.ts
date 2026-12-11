@@ -81,8 +81,11 @@ export function useOthelloAi({
       const moves = getValidMoves(board, aiColor);
       if (moves.length > 0) {
         const res =
-          aiDifficulty === 6
-            ? await getCnnModelMove(board, aiColor)
+          aiDifficulty >= 6
+            ? await getCnnModelMove(board, aiColor, {
+                mctsSims: aiDifficulty >= 7 ? 64 : 0,
+                shouldAbort: () => boardGenerationRef.current !== generation,
+              })
             : minimax(board, aiDifficulty, true, aiColor);
 
         if (boardGenerationRef.current !== generation) {
@@ -123,12 +126,14 @@ export function useOthelloAi({
     setSuggestion(null);
 
     try {
-      if (difficulty === 6) {
-        const { move, rationale } = await getCnnModelMove(board, currentPlayer);
+      if (difficulty >= 6) {
+        const mctsSims = difficulty >= 7 ? 64 : 0;
+        const { move, rationale } = await getCnnModelMove(board, currentPlayer, { mctsSims });
         if (move) {
           setSuggestion({ move, rationale });
           const moveStr = `${ROW_LABELS[move.row]}${move.col + 1}`;
-          toast({ title: 'Trained Model Suggestion', description: `ResNet-8 CNN V3 suggests moving to ${moveStr}.` });
+          const label = mctsSims > 0 ? `AlphaZero MCTS(${mctsSims})` : 'AlphaZero SE-ResNet-6';
+          toast({ title: 'Trained Model Suggestion', description: `${label} suggests moving to ${moveStr}.` });
         } else {
           toast({ title: 'No Suggestion Available', description: 'There are no valid moves to suggest.', variant: 'destructive' });
         }

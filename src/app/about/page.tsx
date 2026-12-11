@@ -35,7 +35,7 @@ export default function AboutPage() {
           </CardHeader>
           <CardContent className="space-y-4 text-muted-foreground">
             <p>
-              The trained AI opponent in this application is based on the seminal deep reinforcement learning architecture proposed by <strong>David et al. (DeepMind AlphaZero)</strong>. It consists of an 8-residual block Convolutional Neural Network (ResNet-8 CNN V3) with dual evaluation heads:
+              The trained AI opponent in this application is based on the deep reinforcement learning architecture proposed by <strong>Silver et al. (DeepMind AlphaZero)</strong>. It consists of a 6-block Squeeze-and-Excitation Residual Network (SE-ResNet-6, 96 channels) with dual evaluation heads, paired with client-side PUCT Monte Carlo Tree Search (MCTS):
             </p>
             <ul className="list-disc pl-5 space-y-2">
               <li><strong>Policy Head:</strong> Outputs logit probabilities across all 64 board cells to select high-reward moves.</li>

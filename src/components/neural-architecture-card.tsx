@@ -19,10 +19,11 @@ export default function NeuralArchitectureCard() {
             David et al. (AlphaZero) Architecture
           </h4>
           <p className="text-muted-foreground text-xs leading-relaxed">
-            Based on the neural network design established by David et al. (DeepMind AlphaZero). It
-            features an 8-residual-block Convolutional Neural Network (ResNet-8) with dual
-            prediction heads: a <strong>Policy Head</strong> (64 logit outputs for move selection)
-            and a <strong>Value Head</strong> (board evaluation).
+            Based on the neural network design established by Silver et al. (DeepMind AlphaZero). It
+            features a 6-block Squeeze-and-Excitation Residual Network (SE-ResNet-6, 96 channels)
+            with dual prediction heads — a <strong>Policy Head</strong> (64 logit outputs) and a{' '}
+            <strong>Value Head</strong> (board evaluation) — paired with client-side{' '}
+            <strong>PUCT MCTS</strong> search.
           </p>
         </div>
 

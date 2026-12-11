@@ -47,7 +47,8 @@ const DifficultySelector = ({ id, value, onChange }: { id: string; value: number
       <SelectItem value="3">Hard (Depth 3)</SelectItem>
       <SelectItem value="4">Expert (Depth 4)</SelectItem>
       <SelectItem value="5">Master (Depth 5)</SelectItem>
-      <SelectItem value="6">Trained Model (ResNet-8 CNN V3)</SelectItem>
+      <SelectItem value="6">Trained Model (SE-ResNet-6 1-Ply)</SelectItem>
+      <SelectItem value="7">Grandmaster (AlphaZero MCTS-64)</SelectItem>
     </SelectContent>
   </Select>
 );
