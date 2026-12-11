@@ -21,7 +21,7 @@ This project was built with the help of an AI coding assistant and utilizes a mo
 - **Language**: [TypeScript](https://www.typescriptlang.org/)
 - **Styling**: [Tailwind CSS](https://tailwindcss.com/)
 - **UI Components**: [ShadCN UI](https://ui.shadcn.com/)
-- **Generative AI**: [Google Gemini](https://ai.google/gemini) via [Genkit](https://firebase.google.com/docs/genkit), Google's open-source generative AI framework.
+- **Generative AI**: [Google Gemini](https://ai.google/gemini) via [Genkit](https://genkit.dev), Google's open-source generative AI framework.
 - **Icons**: [Lucide React](https://lucide.dev/guide/packages/lucide-react)
 - **State Management**: React Hooks (`useState`, `useEffect`, `useCallback`)
 

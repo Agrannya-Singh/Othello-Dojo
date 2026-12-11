@@ -1,0 +1,137 @@
+import { ObjectId } from 'mongodb';
+import type { GameDocument } from '@/lib/models';
+
+type StoredGameDoc = GameDocument & { _id: ObjectId };
+
+let store: StoredGameDoc[] = [];
+
+export function resetMockDatabase(): void {
+  store = [];
+}
+
+export function getMockGamesSnapshot(): StoredGameDoc[] {
+  return store.map((doc) => ({
+    ...doc,
+    moveHistory: doc.moveHistory.map((m) => ({
+      player: m.player,
+      move: m.move ? { ...m.move } : null,
+    })),
+  }));
+}
+
+function matchesFilter(doc: StoredGameDoc, filter: Record<string, unknown>): boolean {
+  for (const [key, expected] of Object.entries(filter)) {
+    const actual = doc[key as keyof StoredGameDoc];
+    if (expected instanceof ObjectId) {
+      if (!(actual instanceof ObjectId) || !actual.equals(expected)) {
+        return false;
+      }
+    } else if (actual !== expected) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function applyProjection<T extends Record<string, unknown>>(
+  doc: StoredGameDoc,
+  projection?: Record<string, 0 | 1>
+): T {
+  if (!projection) {
+    return { ...doc } as unknown as T;
+  }
+  const out: Record<string, unknown> = { _id: doc._id };
+  for (const [key, include] of Object.entries(projection)) {
+    if (include === 1) {
+      out[key] = doc[key as keyof StoredGameDoc];
+    }
+  }
+  return out as T;
+}
+
+class InMemoryGamesCollection {
+  async insertOne(doc: GameDocument): Promise<{ insertedId: ObjectId }> {
+    const _id = new ObjectId();
+    store.push({ ...doc, _id });
+    return { insertedId: _id };
+  }
+
+  async findOne(
+    filter: Record<string, unknown>,
+    options?: { projection?: Record<string, 0 | 1> }
+  ): Promise<Record<string, unknown> | null> {
+    const found = store.find((doc) => matchesFilter(doc, filter));
+    if (!found) return null;
+    return applyProjection(found, options?.projection);
+  }
+
+  async updateOne(
+    filter: Record<string, unknown>,
+    update: {
+      $push?: { moveHistory?: { $each?: GameDocument['moveHistory'] } | GameDocument['moveHistory'][number] };
+      $set?: Partial<GameDocument>;
+    }
+  ): Promise<{ matchedCount: number; modifiedCount: number }> {
+    const idx = store.findIndex((doc) => matchesFilter(doc, filter));
+    if (idx === -1) {
+      return { matchedCount: 0, modifiedCount: 0 };
+    }
+
+    const existing = { ...store[idx] };
+    if (update.$push?.moveHistory) {
+      const pushSpec = update.$push.moveHistory;
+      const items =
+        typeof pushSpec === 'object' && pushSpec !== null && '$each' in pushSpec && Array.isArray(pushSpec.$each)
+          ? pushSpec.$each
+          : [pushSpec as GameDocument['moveHistory'][number]];
+      existing.moveHistory = [...existing.moveHistory, ...items];
+    }
+
+    if (update.$set) {
+      Object.assign(existing, update.$set);
+    }
+
+    store[idx] = existing;
+    return { matchedCount: 1, modifiedCount: 1 };
+  }
+
+  aggregate<T = Record<string, unknown>>(pipeline: Array<Record<string, unknown>>) {
+    let rows: Array<Record<string, unknown>> = store.map((d) => ({ ...d }));
+
+    for (const stage of pipeline) {
+      if ('$sort' in stage && stage.$sort) {
+        const sortSpec = stage.$sort as Record<string, 1 | -1>;
+        const [[field, dir]] = Object.entries(sortSpec);
+        rows.sort((a, b) => {
+          const av = a[field] instanceof Date ? (a[field] as Date).getTime() : Number(a[field] ?? 0);
+          const bv = b[field] instanceof Date ? (b[field] as Date).getTime() : Number(b[field] ?? 0);
+          return dir === -1 ? bv - av : av - bv;
+        });
+      } else if ('$limit' in stage && typeof stage.$limit === 'number') {
+        rows = rows.slice(0, stage.$limit);
+      } else if ('$project' in stage && stage.$project) {
+        const proj = stage.$project as Record<string, unknown>;
+        rows = rows.map((row) => {
+          const projected: Record<string, unknown> = { _id: row._id };
+          for (const [key, rule] of Object.entries(proj)) {
+            if (rule === 1) {
+              projected[key] = row[key];
+            } else if (key === 'moveCount') {
+              const history = Array.isArray(row.moveHistory) ? row.moveHistory : [];
+              projected.moveCount = history.length;
+            }
+          }
+          return projected;
+        });
+      }
+    }
+
+    return {
+      toArray: async () => rows as T[],
+    };
+  }
+}
+
+export async function getCollection<T = GameDocument>(_collectionName: string) {
+  return new InMemoryGamesCollection() as unknown as import('mongodb').Collection<T & import('mongodb').Document>;
+}

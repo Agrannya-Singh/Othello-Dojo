@@ -6,7 +6,6 @@
  */
 
 import { z } from 'zod';
-import type { Player } from '@/types/othello'; // Assuming this type path is correct
 
 // ============================================================================
 // CORE VALIDATION SCHEMAS
@@ -73,3 +72,30 @@ export type Move = z.infer<typeof MoveSchema>;
  * TypeScript type for a single item in the move history.
  */
 export type MoveHistoryItem = z.infer<typeof MoveHistoryItemSchema>;
+
+/**
+ * Serialized representation of a game document returned to client components.
+ */
+export interface SerializedGameDocument
+  extends Omit<GameDocument, 'createdAt' | 'updatedAt'> {
+  _id: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * Lightweight summary of a saved game for history browsing.
+ */
+export interface GameSummary {
+  _id: string;
+  gameMode: GameDocument['gameMode'];
+  userPlayer: GameDocument['userPlayer'];
+  difficulty?: number;
+  aiDifficulties?: GameDocument['aiDifficulties'];
+  status: GameDocument['status'];
+  winner?: GameDocument['winner'];
+  finalScore?: GameDocument['finalScore'];
+  moveCount: number;
+  createdAt: string;
+  updatedAt: string;
+}

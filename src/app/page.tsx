@@ -6,14 +6,23 @@
  */
 'use client';
 
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import Link from 'next/link';
-import { Bot, BrainCircuit, Lightbulb, BarChart, Info, Undo, ListCollapse, Users, Trophy, RotateCcw, Settings, BookOpen, Cpu } from 'lucide-react';
+import { Bot, BrainCircuit, Lightbulb, BarChart, Info, Undo, ListCollapse, Users, Trophy, RotateCcw, Settings, BookOpen, Cpu, History, Copy, Check } from 'lucide-react';
 import type { BoardState, Player, Move } from '@/types/othello';
 import { createInitialBoard, getValidMoves, applyMove, getScore, getOpponent, boardToString, getFlipsForMove } from '@/lib/othello';
+import {
+  advanceGameWithMove,
+  computePlayerUndoCount,
+  createInitialHistory,
+  getLatestBoardMove,
+  reconstructGameFromMoveHistory,
+  type HistoryEntry,
+} from '@/lib/game-history';
 import OthelloBoard from '@/components/othello-board';
 import GameInfoPanel from '@/components/game-info-panel';
 import AiPanel from '@/components/ai-panel';
+import SavedGamesDialog from '@/components/saved-games-dialog';
 import { visualizeAiDecision } from '@/ai/flows/real-time-decision-visualization';
 import { analyzeGame } from '@/ai/flows/game-analysis';
 import type { AnalyzeGameOutput } from '@/ai/flows/game-analysis';
@@ -28,8 +37,15 @@ import { Loader2 } from 'lucide-react';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
-// Import the corrected, individual server actions for game persistence.
-import { createGame, addMoveToGame, concludeGame } from '@/app/actions/gameActions';
+// Server actions for full MongoDB game lifecycle persistence & retrieval.
+import {
+  createGame,
+  addMovesToGame,
+  undoMovesInGame,
+  concludeGame,
+  getGameById,
+  abandonGame,
+} from '@/app/actions/gameActions';
 
 const rowLabels = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
 
@@ -41,13 +57,23 @@ export default function Home() {
   const [score, setScore] = useState({ black: 2, white: 2 });
   const [gameState, setGameState] = useState<'menu' | 'playing' | 'gameOver'>('menu');
   const [gameMode, setGameMode] = useState<'playerVsAi' | 'aiVsAi'>('playerVsAi');
-  const [history, setHistory] = useState<{ board: BoardState; player: Player; move: Move | null }[]>([]);
+  const [history, setHistory] = useState<HistoryEntry[]>(() => createInitialHistory());
 
   /**
    * @state {string | null} gameId - The MongoDB document _id for the current game session.
-   * This is crucial for persisting moves and concluding the game. It is null if no game is active.
+   * This is crucial for persisting moves, syncing undo/skips, and concluding the game.
    */
   const [gameId, setGameId] = useState<string | null>(null);
+  const [isSavedGamesOpen, setIsSavedGamesOpen] = useState(false);
+  const [loadingSavedGame, setLoadingSavedGame] = useState(false);
+  const [copiedGameId, setCopiedGameId] = useState(false);
+
+  // Refs for sequential MongoDB ordering and preventing async AI/DB stale writes across game transitions.
+  const activeGameIdRef = useRef<string | null>(null);
+  const dbQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const gameSessionRef = useRef(0);
+  const boardGenerationRef = useRef(0);
+  const concludedGameIdRef = useRef<string | null>(null);
 
   // Difficulty State
   const [difficulty, setDifficulty] = useState(1);
@@ -84,80 +110,110 @@ export default function Home() {
   };
 
   /**
-   * Recalculates valid moves for the current player, updates the score,
-   * and checks for game-over conditions (no valid moves for either player).
-   * @param {BoardState} currentBoard - The current state of the game board.
-   * @param {Player} player - The player whose turn it is.
+   * Enqueues a MongoDB Server Action sequentially so createGame, move appends,
+   * undo syncs, and game conclusion always execute in strict FIFO order.
    */
-  const updateGameData = useCallback((currentBoard: BoardState, player: Player) => {
-    const newValidMoves = getValidMoves(currentBoard, player);
-    setValidMoves(newValidMoves);
-    setScore(getScore(currentBoard));
+  const enqueueDbOp = useCallback((task: () => Promise<void>) => {
+    const next = dbQueueRef.current.then(task, task);
+    dbQueueRef.current = next;
+    return next;
+  }, []);
 
-    if (newValidMoves.length === 0) {
-      const opponent = getOpponent(player);
-      const opponentMoves = getValidMoves(currentBoard, opponent);
+  /**
+   * Loads and reconstructs a saved game session from MongoDB via `getGameById`.
+   */
+  const handleLoadGameById = useCallback(async (targetGameId: string) => {
+    const trimmedId = targetGameId.trim();
+    if (!trimmedId) return;
 
-      if (opponentMoves.length === 0) {
-        setGameState('gameOver');
-      } else {
+    setLoadingSavedGame(true);
+    try {
+      const result = await getGameById(trimmedId);
+      if (!result.success) {
         toast({
-          title: "Turn Skipped",
-          description: `No valid moves for ${player}. ${opponent}'s turn.`,
+          title: "Could Not Load Game",
+          description: result.message,
+          variant: "destructive",
         });
-        setCurrentPlayer(opponent);
+        return;
       }
-    }
-  }, [toast]);
 
-  /**
-   * Effect to update game data (valid moves, score) whenever the board or
-   * current player changes during an active game.
-   */
+      const loaded = result.game;
+      const previousGameId = activeGameIdRef.current;
+      const shouldAbandonPrevious =
+        gameState === 'playing' && previousGameId && previousGameId !== loaded._id;
+
+      gameSessionRef.current += 1;
+      boardGenerationRef.current += 1;
+      activeGameIdRef.current = loaded._id;
+      concludedGameIdRef.current = loaded.status === 'completed' ? loaded._id : null;
+
+      if (shouldAbandonPrevious && previousGameId) {
+        enqueueDbOp(async () => {
+          await abandonGame(previousGameId);
+        });
+      }
+
+      const reconstructed = reconstructGameFromMoveHistory(loaded.moveHistory, loaded.status);
+
+      setGameId(loaded._id);
+      setGameMode(loaded.gameMode);
+      setUserPlayer(loaded.userPlayer ?? null);
+      if (typeof loaded.difficulty === 'number') {
+        setDifficulty(loaded.difficulty);
+      }
+      if (loaded.aiDifficulties) {
+        setAi1Difficulty(loaded.aiDifficulties.ai1);
+        setAi2Difficulty(loaded.aiDifficulties.ai2);
+      }
+
+      setBoard(reconstructed.board);
+      setHistory(reconstructed.history);
+      setCurrentPlayer(reconstructed.currentPlayer);
+      setLastMove(reconstructed.lastMove);
+      setScore(reconstructed.score);
+      setValidMoves(
+        reconstructed.isGameOver
+          ? []
+          : getValidMoves(reconstructed.board, reconstructed.currentPlayer)
+      );
+      setGameState(reconstructed.isGameOver ? 'gameOver' : 'playing');
+      setAiIsThinking(false);
+      setSuggestion(null);
+      setVisualization(null);
+      setGameAnalysis(null);
+      setFlippingPieces([]);
+      setIsSavedGamesOpen(false);
+
+      toast({
+        title: reconstructed.isGameOver ? "Completed Game Loaded" : "Game Resumed",
+        description: `Loaded ${loaded.moveHistory.length} moves from MongoDB.`,
+      });
+    } finally {
+      setLoadingSavedGame(false);
+    }
+  }, [enqueueDbOp, gameState, toast]);
+
+  // Support deep-linking directly to a saved game via `/?gameId=<objectId>`
   useEffect(() => {
-    if (gameState === 'playing') {
-      updateGameData(board, currentPlayer);
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const initialGameId = params.get('gameId');
+    if (initialGameId) {
+      handleLoadGameById(initialGameId);
     }
-  }, [board, currentPlayer, gameState, updateGameData]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   /**
-   * Effect to trigger the final save operation when the game concludes.
-   * This calls the `concludeGame` server action to update the game document
-   * with the final status, winner, and score.
-   */
-  useEffect(() => {
-    if (gameState === 'gameOver') {
-      const handleConcludeGame = async () => {
-        if (!gameId) {
-          console.error("Game Over: Cannot conclude game without a valid gameId.");
-          return;
-        }
-
-        const finalScore = getScore(board);
-        const winner: Player | 'draw' = finalScore.black > finalScore.white ? 'black' : finalScore.white > finalScore.black ? 'white' : 'draw';
-        const gameResult = { winner, finalScore };
-
-        const result = await concludeGame(gameId, gameResult);
-
-        if (result.success) {
-          toast({ title: "Game Over!", description: `Winner: ${winner}. Game result saved.` });
-        } else {
-          toast({ title: "Save Failed", description: result.message, variant: "destructive" });
-        }
-      };
-      handleConcludeGame();
-    }
-  }, [gameState, board, gameId, toast]);
-
-  /**
-   * Processes a player or AI move. Updates the local board state and history,
-   * and then calls the `addMoveToGame` server action to persist the move.
+   * Processes a player or AI move, resolves immediate turn-skips or game-over
+   * state, updates local history, and atomically persists move(s) to MongoDB.
    * @param {Move} move - The move to be executed.
    */
-  const handlePlayerMove = async (move: Move) => {
-    const boardBeforeMove = board;
-    const newBoard = applyMove(board, currentPlayer, move.row, move.col);
+  const handlePlayerMove = useCallback((move: Move) => {
+    const outcome = advanceGameWithMove(board, currentPlayer, move);
     const flipped = getFlipsForMove(board, currentPlayer, move.row, move.col);
+    const finalScore = getScore(outcome.newBoard);
 
     setFlippingPieces(flipped.map(p => ({ ...p })));
     setTimeout(() => setFlippingPieces([]), 500);
@@ -167,21 +223,66 @@ export default function Home() {
       setTimeout(() => playSound('flip'), 200);
     }
 
-    setHistory(prev => [...prev, { board: boardBeforeMove, player: currentPlayer, move }]);
-    setBoard(newBoard);
+    boardGenerationRef.current += 1;
+    setHistory(prev => [...prev, ...outcome.newEntries]);
+    setBoard(outcome.newBoard);
     setLastMove(move);
-    setCurrentPlayer(getOpponent(currentPlayer));
+    setScore(finalScore);
+    setCurrentPlayer(outcome.nextPlayer);
     setSuggestion(null);
 
-    // Persist the move to the database if a game is active.
-    if (gameId) {
-      const moveData = { player: currentPlayer, move };
-      const result = await addMoveToGame(gameId, moveData);
-      if (!result.success) {
-        toast({ title: "Save Error", description: "The last move could not be saved.", variant: "destructive" });
+    if (outcome.isGameOver) {
+      setValidMoves([]);
+      setGameState('gameOver');
+    } else {
+      setValidMoves(getValidMoves(outcome.newBoard, outcome.nextPlayer));
+      if (outcome.skippedPlayer) {
+        toast({
+          title: "Turn Skipped",
+          description: `No valid moves for ${outcome.skippedPlayer}. ${outcome.nextPlayer}'s turn.`,
+        });
       }
     }
-  };
+
+    const sessionToken = gameSessionRef.current;
+    enqueueDbOp(async () => {
+      const currentDbGameId = activeGameIdRef.current;
+      if (!currentDbGameId || gameSessionRef.current !== sessionToken) {
+        if (outcome.isGameOver) {
+          const winner: Player | 'draw' =
+            finalScore.black > finalScore.white
+              ? 'black'
+              : finalScore.white > finalScore.black
+              ? 'white'
+              : 'draw';
+          toast({ title: "Game Over!", description: `Winner: ${winner}.` });
+        }
+        return;
+      }
+
+      const moveResult = await addMovesToGame(currentDbGameId, outcome.persistedMoves);
+      if (!moveResult.success) {
+        toast({ title: "Save Error", description: "The last move could not be saved.", variant: "destructive" });
+      }
+
+      if (outcome.isGameOver && concludedGameIdRef.current !== currentDbGameId) {
+        concludedGameIdRef.current = currentDbGameId;
+        const winner: Player | 'draw' =
+          finalScore.black > finalScore.white
+            ? 'black'
+            : finalScore.white > finalScore.black
+            ? 'white'
+            : 'draw';
+
+        const concludeResult = await concludeGame(currentDbGameId, { winner, finalScore });
+        if (concludeResult.success) {
+          toast({ title: "Game Over!", description: `Winner: ${winner}. Game result saved.` });
+        } else {
+          toast({ title: "Save Failed", description: concludeResult.message, variant: "destructive" });
+        }
+      }
+    });
+  }, [board, currentPlayer, enqueueDbOp, toast]);
 
   /**
    * Handles user clicks on the Othello board cells, validating and executing the move.
@@ -197,40 +298,73 @@ export default function Home() {
 
   /**
    * Resets the entire game state to its initial default values.
-   * Also clears the `gameId`, effectively ending the previous session.
+   * Marks any active in-progress database session as abandoned and clears `gameId`.
    */
   const resetGame = () => {
-    const initialBoard = createInitialBoard();
+    const previousGameId = activeGameIdRef.current;
+    const wasPlaying = gameState === 'playing';
+
+    gameSessionRef.current += 1;
+    boardGenerationRef.current += 1;
+    activeGameIdRef.current = null;
+    concludedGameIdRef.current = null;
+
+    const initialHistory = createInitialHistory();
+    const initialBoard = initialHistory[0].board;
     setBoard(initialBoard);
     setCurrentPlayer('black');
+    setScore(getScore(initialBoard));
+    setValidMoves([]);
+    setAiIsThinking(false);
     setGameState('menu');
     setSuggestion(null);
     setVisualization(null);
     setLastMove(null);
-    setHistory([{ board: initialBoard, player: 'black', move: null }]);
+    setFlippingPieces([]);
+    setHistory(initialHistory);
     setGameAnalysis(null);
     setGameId(null);
+
+    if (previousGameId && wasPlaying) {
+      enqueueDbOp(async () => {
+        await abandonGame(previousGameId);
+      });
+    }
   };
 
   /**
-   * Initializes a new game session. Resets local state and calls the `createGame`
-   * server action to create a new document in the database, storing its ID.
+   * Initializes a new game session. Resets local state and enqueues `createGame`
+   * so all subsequent moves and undo operations share the resolved MongoDB `_id`.
    * @param {'playerVsAi' | 'aiVsAi'} mode - The selected game mode.
    * @param {Player | null} player - The color the user chose to play as, if applicable.
    */
   const startGame = async (mode: 'playerVsAi' | 'aiVsAi', player: Player | null) => {
-    // Reset local state for a new game
-    const initialBoard = createInitialBoard();
+    const previousGameId = activeGameIdRef.current;
+    const wasPlaying = gameState === 'playing';
+
+    gameSessionRef.current += 1;
+    boardGenerationRef.current += 1;
+    const sessionToken = gameSessionRef.current;
+    activeGameIdRef.current = null;
+    concludedGameIdRef.current = null;
+
+    const initialHistory = createInitialHistory();
+    const initialBoard = initialHistory[0].board;
     setBoard(initialBoard);
     setCurrentPlayer('black');
+    setScore(getScore(initialBoard));
+    setValidMoves(getValidMoves(initialBoard, 'black'));
+    setAiIsThinking(false);
     setGameState('playing');
-    setHistory([{ board: initialBoard, player: 'black', move: null }]);
+    setHistory(initialHistory);
     setGameAnalysis(null);
     setSuggestion(null);
     setVisualization(null);
     setLastMove(null);
+    setFlippingPieces([]);
     setUserPlayer(player);
     setGameMode(mode);
+    setGameId(null);
 
     // Prepare settings for the new game document.
     const gameSettings = {
@@ -240,14 +374,25 @@ export default function Home() {
       ...(mode === 'aiVsAi' && { aiDifficulties: { ai1: ai1Difficulty, ai2: ai2Difficulty } }),
     };
 
-    // Create the game document in the database.
-    const result = await createGame(gameSettings);
-    if (result.success && result.gameId) {
-      setGameId(result.gameId); // Store the new game's ID.
-      toast({ title: "New Game Started", description: "Game session is being saved." });
-    } else {
-      toast({ title: "Database Error", description: "Could not create a new game record.", variant: "destructive" });
-    }
+    // Create the game document in MongoDB via the sequential queue.
+    enqueueDbOp(async () => {
+      if (previousGameId && wasPlaying) {
+        await abandonGame(previousGameId);
+      }
+
+      const result = await createGame(gameSettings);
+      if (result.success && result.gameId) {
+        if (gameSessionRef.current !== sessionToken) {
+          await abandonGame(result.gameId);
+          return;
+        }
+        activeGameIdRef.current = result.gameId;
+        setGameId(result.gameId);
+        toast({ title: "New Game Started", description: "Game session is being saved." });
+      } else if (gameSessionRef.current === sessionToken) {
+        toast({ title: "Database Error", description: "Could not create a new game record.", variant: "destructive" });
+      }
+    });
   };
 
   const startPlayerVsAiGame = async (player: Player) => startGame('playerVsAi', player);
@@ -318,7 +463,7 @@ export default function Home() {
 
     try {
       const moveHistoryStr = history.slice(1).map((entry, index) =>
-        `${index + 1}. ${entry.player} ${entry.move ? `${rowLabels[entry.move.row]}${entry.move.col + 1}` : 'N/A'}`
+        `${index + 1}. ${entry.player} ${entry.move ? `${rowLabels[entry.move.row]}${entry.move.col + 1}` : 'Skipped'}`
       ).join(', ');
 
       const finalScore = getScore(board);
@@ -351,36 +496,52 @@ export default function Home() {
       return;
     }
 
-    let calculatedMovesToUndo = movesToUndo;
-    if (calculatedMovesToUndo === undefined) {
-      calculatedMovesToUndo = (userPlayer === currentPlayer) ? 1 : 2;
-    }
+    const calculatedMovesToUndo =
+      movesToUndo !== undefined
+        ? movesToUndo
+        : computePlayerUndoCount(history, userPlayer);
 
-    if (calculatedMovesToUndo <= 0) {
-      toast({ title: "Invalid Undo", description: "Number of moves to undo must be greater than 0.", variant: "destructive" });
-      return;
-    }
-
-    if (history.length <= calculatedMovesToUndo) {
-      const initialBoard = createInitialBoard();
-      setBoard(initialBoard);
-      setCurrentPlayer('black');
-      setHistory([{ board: initialBoard, player: 'black', move: null }]);
-      toast({ title: "Game Reset", description: `Undid all ${history.length - 1} moves. Game reset to initial state.` });
+    if (calculatedMovesToUndo <= 0 || calculatedMovesToUndo >= history.length) {
+      toast({ title: "Invalid Undo", description: "No valid moves available to undo.", variant: "destructive" });
       return;
     }
 
     const newHistory = history.slice(0, -calculatedMovesToUndo);
     const lastState = newHistory[newHistory.length - 1];
+    if (!lastState) {
+      return;
+    }
 
-    if (lastState) {
-      setBoard(lastState.board);
-      setCurrentPlayer(lastState.player);
-      setLastMove(lastState.move);
-      setHistory(newHistory);
+    boardGenerationRef.current += 1;
+    setBoard(lastState.board);
+    setCurrentPlayer(lastState.nextPlayer);
+    setLastMove(getLatestBoardMove(newHistory));
+    setHistory(newHistory);
+    setScore(getScore(lastState.board));
+    setValidMoves(getValidMoves(lastState.board, lastState.nextPlayer));
+    setSuggestion(null);
+    setVisualization(null);
+
+    if (newHistory.length === 1) {
+      toast({ title: "Game Reset", description: `Undid all ${calculatedMovesToUndo} moves. Game reset to initial state.` });
+    } else {
       const moveText = calculatedMovesToUndo === 1 ? 'move' : 'moves';
       toast({ title: "Undo Successful", description: `Undid ${calculatedMovesToUndo} ${moveText}.` });
     }
+
+    const sessionToken = gameSessionRef.current;
+    enqueueDbOp(async () => {
+      const currentDbGameId = activeGameIdRef.current;
+      if (!currentDbGameId || gameSessionRef.current !== sessionToken) return;
+      const result = await undoMovesInGame(currentDbGameId, calculatedMovesToUndo);
+      if (!result.success) {
+        toast({
+          title: "Database Sync Warning",
+          description: result.message || "Could not sync undo to MongoDB.",
+          variant: "destructive",
+        });
+      }
+    });
   };
 
   const handleAdvancedUndo = (moveCount: number) => {
@@ -410,6 +571,7 @@ export default function Home() {
     if (gameState !== 'playing' || aiIsThinking) return;
 
     const handleAiMove = async (aiDifficulty: number, aiColor: Player) => {
+      const generation = boardGenerationRef.current;
       setAiIsThinking(true);
       const moves = getValidMoves(board, aiColor);
       if (moves.length > 0) {
@@ -420,6 +582,10 @@ export default function Home() {
         } else {
           const res = minimax(board, aiDifficulty, true, aiColor);
           bestMove = res.move;
+        }
+        if (boardGenerationRef.current !== generation) {
+          setAiIsThinking(false);
+          return;
         }
         if (bestMove) {
           handlePlayerMove(bestMove);
@@ -434,7 +600,14 @@ export default function Home() {
       const currentAiDifficulty = currentPlayer === 'black' ? ai1Difficulty : ai2Difficulty;
       handleAiMove(currentAiDifficulty, currentPlayer);
     }
-  }, [gameState, currentPlayer, aiPlayer, aiIsThinking, board, difficulty, gameMode, ai1Difficulty, ai2Difficulty]);
+  }, [gameState, currentPlayer, aiPlayer, aiIsThinking, board, difficulty, gameMode, ai1Difficulty, ai2Difficulty, handlePlayerMove]);
+
+  const handleCopyGameId = async () => {
+    if (!gameId || typeof navigator === 'undefined' || !navigator.clipboard) return;
+    await navigator.clipboard.writeText(gameId);
+    setCopiedGameId(true);
+    setTimeout(() => setCopiedGameId(false), 1500);
+  };
 
   const displayedSuggestion = suggestion && (
     <div className="text-sm p-3 bg-muted rounded-md space-y-1">
@@ -443,7 +616,12 @@ export default function Home() {
     </div>
   );
 
-  const canUndo = gameState === 'playing' && history.length > 1 && !aiIsThinking && gameMode === 'playerVsAi' && currentPlayer === userPlayer;
+  const canUndo =
+    gameState === 'playing' &&
+    !aiIsThinking &&
+    gameMode === 'playerVsAi' &&
+    currentPlayer === userPlayer &&
+    computePlayerUndoCount(history, userPlayer) > 0;
   const canAdvancedUndo = gameState === 'playing' && history.length > 1 && !aiIsThinking;
   const availableMoves = history.length - 1;
 
@@ -457,11 +635,20 @@ export default function Home() {
           </h1>
         </div>
         <p className="text-muted-foreground mt-2">Observe, Learn, and Play against a learning Othello AI.</p>
-        <div className="mt-4">
+        <div className="mt-4 flex items-center justify-center gap-4">
           <Link href="/about" className="text-sm text-primary hover:underline flex items-center justify-center gap-1">
             <Info className="w-4 h-4" />
             About this App
           </Link>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setIsSavedGamesOpen(true)}
+            className="gap-1.5"
+          >
+            <History className="w-4 h-4" />
+            Saved Games
+          </Button>
         </div>
       </header>
 
@@ -586,8 +773,21 @@ export default function Home() {
               </div>
             </CardHeader>
             <CardContent>
-              <div className="mb-3 text-xs text-muted-foreground">
-                Total moves: {availableMoves} | Current player: {currentPlayer}
+              <div className="mb-3 flex flex-col gap-1 text-xs text-muted-foreground">
+                <div>Total moves: {availableMoves} | Current player: {currentPlayer}</div>
+                {gameId && (
+                  <div className="flex items-center justify-between gap-2 rounded bg-muted/50 px-2 py-1 font-mono text-[11px]">
+                    <span className="truncate" title={gameId}>DB ID: {gameId}</span>
+                    <button
+                      type="button"
+                      onClick={handleCopyGameId}
+                      className="text-primary hover:opacity-80 shrink-0"
+                      title="Copy MongoDB Game ID"
+                    >
+                      {copiedGameId ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                    </button>
+                  </div>
+                )}
               </div>
               <ScrollArea className="h-48 w-full">
                 <div className="space-y-2 font-code text-sm">
@@ -598,7 +798,9 @@ export default function Home() {
                         <div className={`w-3 h-3 rounded-full ${entry.player === 'black' ? 'bg-black' : 'bg-white border'}`} />
                         <span className="capitalize w-14">{entry.player}</span>
                       </div>
-                      <span>{entry.move ? `${rowLabels[entry.move.row]}${entry.move.col + 1}` : 'N/A'}</span>
+                      <span className={!entry.move ? 'italic text-muted-foreground' : undefined}>
+                        {entry.move ? `${rowLabels[entry.move.row]}${entry.move.col + 1}` : 'Skipped'}
+                      </span>
                     </div>
                   ))}
                   {history.length <= 1 && (
@@ -681,6 +883,14 @@ export default function Home() {
           )}
         </DialogContent>
       </Dialog>
+
+      <SavedGamesDialog
+        open={isSavedGamesOpen}
+        onOpenChange={setIsSavedGamesOpen}
+        onLoadGame={handleLoadGameById}
+        loadingGame={loadingSavedGame}
+        activeGameId={gameId}
+      />
     </div>
   );
 }
