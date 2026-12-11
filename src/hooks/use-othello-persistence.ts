@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useCallback, useRef } from 'react';
-import type { Player } from '@/types/othello';
+import type { GameMode, Player } from '@/types/othello';
 import type { GameDocument, MoveHistoryItem } from '@/lib/models';
 import {
   createGame,
@@ -10,7 +10,8 @@ import {
   concludeGame,
   abandonGame,
 } from '@/app/actions/gameActions';
-import { updateCachedGameId } from '@/lib/session-cache';
+import { submitOnlineMove } from '@/app/actions/roomActions';
+import { getOrCreateClientId, updateCachedGameId } from '@/lib/session-cache';
 import { useToast } from '@/hooks/use-toast';
 
 type ToastFn = ReturnType<typeof useToast>['toast'];
@@ -74,7 +75,9 @@ export function useOthelloPersistence(toast: ToastFn) {
       persistedMoves: MoveHistoryItem[],
       isGameOver: boolean,
       finalScore: { black: number; white: number },
-      sessionToken: number
+      sessionToken: number,
+      mode: GameMode = 'playerVsAi',
+      expectedMoveCount?: number
     ) => {
       enqueueDbOp(async () => {
         const currentDbGameId = activeGameIdRef.current;
@@ -85,11 +88,20 @@ export function useOthelloPersistence(toast: ToastFn) {
           return;
         }
 
-        const moveResult = await addMovesToGame(currentDbGameId, persistedMoves);
+        const moveResult =
+          mode === 'onlinePvP' && typeof expectedMoveCount === 'number'
+            ? await submitOnlineMove(
+                currentDbGameId,
+                getOrCreateClientId(),
+                expectedMoveCount,
+                persistedMoves
+              )
+            : await addMovesToGame(currentDbGameId, persistedMoves);
+
         if (!moveResult.success) {
           toast({
             title: 'Save Error',
-            description: 'The last move could not be saved.',
+            description: moveResult.message || 'The last move could not be saved.',
             variant: 'destructive',
           });
         }

@@ -39,13 +39,26 @@ function normalizeMoveHistory(raw: unknown): MoveHistoryItem[] {
 function serializeGameDocument(game: WithId<GameDocument>): SerializedGameDocument {
   return {
     _id: game._id.toString(),
-    gameMode: game.gameMode === 'aiVsAi' ? 'aiVsAi' : 'playerVsAi',
+    gameMode:
+      game.gameMode === 'onlinePvP'
+        ? 'onlinePvP'
+        : game.gameMode === 'aiVsAi'
+        ? 'aiVsAi'
+        : 'playerVsAi',
     userPlayer: game.userPlayer === 'black' || game.userPlayer === 'white' ? game.userPlayer : null,
     ...(typeof game.difficulty === 'number' && { difficulty: game.difficulty }),
     ...(game.aiDifficulties && {
       aiDifficulties: {
         ai1: Number(game.aiDifficulties.ai1 ?? 1),
         ai2: Number(game.aiDifficulties.ai2 ?? 1),
+      },
+    }),
+    ...(game.roomPlayers && {
+      roomPlayers: {
+        blackJoined: Boolean(game.roomPlayers.blackJoined),
+        whiteJoined: Boolean(game.roomPlayers.whiteJoined),
+        blackClientId: game.roomPlayers.blackClientId ?? null,
+        whiteClientId: game.roomPlayers.whiteClientId ?? null,
       },
     }),
     moveHistory: normalizeMoveHistory(game.moveHistory),
@@ -88,7 +101,12 @@ async function queryGameSummaries(
     const docs = await gamesCollection.aggregate<Record<string, unknown>>(pipeline).toArray();
     const games: GameSummary[] = docs.map((doc) => ({
       _id: String(doc._id),
-      gameMode: doc.gameMode === 'aiVsAi' ? 'aiVsAi' : 'playerVsAi',
+      gameMode:
+        doc.gameMode === 'onlinePvP'
+          ? 'onlinePvP'
+          : doc.gameMode === 'aiVsAi'
+          ? 'aiVsAi'
+          : 'playerVsAi',
       userPlayer: doc.userPlayer === 'black' || doc.userPlayer === 'white' ? doc.userPlayer : null,
       ...(typeof doc.difficulty === 'number' && { difficulty: doc.difficulty }),
       ...(doc.aiDifficulties ? { aiDifficulties: doc.aiDifficulties as GameDocument['aiDifficulties'] } : {}),

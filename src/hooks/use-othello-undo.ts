@@ -1,7 +1,7 @@
 'use client';
 
 import type { MutableRefObject } from 'react';
-import type { BoardState, Move, Player } from '@/types/othello';
+import type { BoardState, GameMode, Move, Player } from '@/types/othello';
 import { getScore, getValidMoves } from '@/lib/othello';
 import {
   computePlayerUndoCount,
@@ -15,8 +15,9 @@ interface UseOthelloUndoOptions {
   history: HistoryEntry[];
   historyRef: MutableRefObject<HistoryEntry[]>;
   gameState: 'menu' | 'playing' | 'gameOver';
-  gameMode: 'playerVsAi' | 'aiVsAi';
+  gameMode: GameMode;
   userPlayer: Player | null;
+  isSpectator: boolean;
   aiIsThinking: boolean;
   difficulty: number;
   ai1Difficulty: number;
@@ -24,12 +25,14 @@ interface UseOthelloUndoOptions {
   activeGameIdRef: MutableRefObject<string | null>;
   gameSessionRef: MutableRefObject<number>;
   boardGenerationRef: MutableRefObject<number>;
+  concludedGameIdRef: MutableRefObject<string | null>;
   setBoard: (board: BoardState) => void;
   setCurrentPlayer: (player: Player) => void;
   setLastMove: (move: Move | null) => void;
   setHistory: (history: HistoryEntry[]) => void;
   setScore: (score: { black: number; white: number }) => void;
   setValidMoves: (moves: Move[]) => void;
+  setGameState: (state: 'menu' | 'playing' | 'gameOver') => void;
   syncUndo: (movesToUndo: number, sessionToken: number) => void;
   toast: ReturnType<typeof useToast>['toast'];
 }
@@ -40,6 +43,7 @@ export function useOthelloUndo({
   gameState,
   gameMode,
   userPlayer,
+  isSpectator,
   aiIsThinking,
   difficulty,
   ai1Difficulty,
@@ -47,26 +51,30 @@ export function useOthelloUndo({
   activeGameIdRef,
   gameSessionRef,
   boardGenerationRef,
+  concludedGameIdRef,
   setBoard,
   setCurrentPlayer,
   setLastMove,
   setHistory,
   setScore,
   setValidMoves,
+  setGameState,
   syncUndo,
   toast,
 }: UseOthelloUndoOptions) {
   const handleUndo = (movesToUndo?: number, forceUndo: boolean = false) => {
-    if (!forceUndo && (history.length < 2 || gameMode === 'aiVsAi')) {
+    if (!forceUndo && (history.length < 2 || gameMode === 'aiVsAi' || isSpectator)) {
       toast({
         title: 'Cannot Undo',
-        description: 'No moves to undo or action not allowed in AI vs AI mode.',
+        description: 'No moves to undo or spectator mode active.',
         variant: 'destructive',
       });
       return;
     }
 
-    const count = movesToUndo !== undefined ? movesToUndo : computePlayerUndoCount(history, userPlayer);
+    const defaultCount =
+      gameMode === 'onlinePvP' ? 1 : computePlayerUndoCount(history, userPlayer);
+    const count = movesToUndo !== undefined ? movesToUndo : defaultCount;
     if (count <= 0 || count >= history.length) {
       toast({
         title: 'Invalid Undo',
@@ -81,6 +89,7 @@ export function useOthelloUndo({
     if (!lastState) return;
 
     boardGenerationRef.current += 1;
+    concludedGameIdRef.current = null;
     historyRef.current = newHistory;
     setBoard(lastState.board);
     setCurrentPlayer(lastState.nextPlayer);
@@ -88,6 +97,9 @@ export function useOthelloUndo({
     setHistory(newHistory);
     setScore(getScore(lastState.board));
     setValidMoves(getValidMoves(lastState.board, lastState.nextPlayer));
+    if (gameState === 'gameOver') {
+      setGameState('playing');
+    }
 
     writeCachedGameSession({
       gameId: activeGameIdRef.current,
@@ -109,6 +121,7 @@ export function useOthelloUndo({
   };
 
   const handleAdvancedUndo = (moveCount: number) => {
+    if (isSpectator) return;
     if (moveCount <= 0 || moveCount >= history.length) {
       toast({
         title: 'Invalid Input',
@@ -121,6 +134,7 @@ export function useOthelloUndo({
   };
 
   const handleUndoAll = () => {
+    if (isSpectator) return;
     if (history.length <= 1) {
       toast({
         title: 'No Moves to Undo',
@@ -132,22 +146,19 @@ export function useOthelloUndo({
     handleUndo(history.length - 1, true);
   };
 
-  const canUndo =
-    gameState === 'playing' &&
-    !aiIsThinking &&
+  const currentNext = history[history.length - 1]?.nextPlayer ?? 'black';
+  const canSimplePlayerUndo =
     gameMode === 'playerVsAi' &&
-    currentPlayerFromHistory(history) === userPlayer &&
+    currentNext === userPlayer &&
     computePlayerUndoCount(history, userPlayer) > 0;
+  const canOnlineUndo = gameMode === 'onlinePvP' && !isSpectator && history.length > 1;
+  const isActiveOrReviewable = gameState === 'playing' || gameState === 'gameOver';
 
   return {
-    canUndo,
-    canAdvancedUndo: gameState === 'playing' && history.length > 1 && !aiIsThinking,
+    canUndo: isActiveOrReviewable && !aiIsThinking && (canSimplePlayerUndo || canOnlineUndo),
+    canAdvancedUndo: isActiveOrReviewable && history.length > 1 && !aiIsThinking && !isSpectator,
     handleUndo,
     handleAdvancedUndo,
     handleUndoAll,
   };
-}
-
-function currentPlayerFromHistory(history: HistoryEntry[]): Player {
-  return history[history.length - 1]?.nextPlayer ?? 'black';
 }

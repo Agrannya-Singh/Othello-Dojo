@@ -3,6 +3,34 @@ import type { HistoryEntry } from './game-history';
 import type { Player } from '../types/othello';
 
 const STORAGE_KEY = 'othello_dojo_active_session_v1';
+const CLIENT_ID_KEY = 'othello_dojo_client_id_v1';
+let memoryClientId: string | null = null;
+
+export function getOrCreateClientId(): string {
+  if (typeof window === 'undefined') {
+    if (!memoryClientId) memoryClientId = `srv_${Math.random().toString(36).slice(2, 12)}`;
+    return memoryClientId;
+  }
+  const existing =
+    readStorageKey(window.localStorage, CLIENT_ID_KEY) ??
+    readStorageKey(window.sessionStorage, CLIENT_ID_KEY);
+  if (existing) return existing;
+
+  const generated =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `cli_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+
+  for (const storage of [window.localStorage, window.sessionStorage]) {
+    try {
+      storage.setItem(CLIENT_ID_KEY, generated);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+  memoryClientId = generated;
+  return generated;
+}
 
 export interface CachedGameSession {
   gameId: string | null;
@@ -54,10 +82,10 @@ function isValidMoveItem(item: unknown): item is MoveHistoryItem {
   );
 }
 
-function readStorageValue(storage: Storage | undefined): string | null {
+function readStorageKey(storage: Storage | undefined, key: string): string | null {
   if (!storage) return null;
   try {
-    return storage.getItem(STORAGE_KEY);
+    return storage.getItem(key);
   } catch {
     return null;
   }
@@ -67,13 +95,16 @@ export function readCachedGameSession(): CachedGameSession | null {
   if (typeof window === 'undefined') return null;
   try {
     const raw =
-      readStorageValue(window.localStorage) ?? readStorageValue(window.sessionStorage);
+      readStorageKey(window.localStorage, STORAGE_KEY) ??
+      readStorageKey(window.sessionStorage, STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Record<string, unknown>;
 
     if (
       parsed.status !== 'in_progress' ||
-      (parsed.gameMode !== 'playerVsAi' && parsed.gameMode !== 'aiVsAi') ||
+      (parsed.gameMode !== 'playerVsAi' &&
+        parsed.gameMode !== 'aiVsAi' &&
+        parsed.gameMode !== 'onlinePvP') ||
       !Array.isArray(parsed.moveHistory) ||
       !parsed.moveHistory.every(isValidMoveItem)
     ) {

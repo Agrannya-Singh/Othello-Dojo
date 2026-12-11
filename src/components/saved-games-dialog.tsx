@@ -157,7 +157,9 @@ export default function SavedGamesDialog({
               {games.map((game) => {
                 const isCurrent = activeGameId === game._id;
                 const modeLabel =
-                  game.gameMode === 'playerVsAi'
+                  game.gameMode === 'onlinePvP'
+                    ? 'Online 2P Room'
+                    : game.gameMode === 'playerVsAi'
                     ? `Player (${game.userPlayer ?? 'black'}) vs AI`
                     : 'AI vs AI';
 

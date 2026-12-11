@@ -34,14 +34,22 @@ export const MoveHistoryItemSchema = z.object({
  * It contains all metadata for a game session and embeds the full move
  * history directly within the document.
  */
+export const RoomPlayersSchema = z.object({
+  blackJoined: z.boolean(),
+  whiteJoined: z.boolean(),
+  blackClientId: z.string().nullable().optional(),
+  whiteClientId: z.string().nullable().optional(),
+});
+
 export const GameDBSchema = z.object({
-  gameMode: z.enum(['playerVsAi', 'aiVsAi']),
+  gameMode: z.enum(['playerVsAi', 'aiVsAi', 'onlinePvP']),
   userPlayer: z.enum(['black', 'white']).nullable(),
   difficulty: z.number().optional(),
   aiDifficulties: z.object({
     ai1: z.number(),
     ai2: z.number(),
   }).optional(),
+  roomPlayers: RoomPlayersSchema.optional(),
   moveHistory: z.array(MoveHistoryItemSchema),
   status: z.enum(['in_progress', 'completed', 'abandoned']),
   winner: z.enum(['black', 'white', 'draw']).optional().nullable(),
@@ -56,6 +64,8 @@ export const GameDBSchema = z.object({
 // ============================================================================
 // TYPESCRIPT TYPES
 // ============================================================================
+
+export type RoomPlayers = z.infer<typeof RoomPlayersSchema>;
 
 /**
  * TypeScript type inferred from the GameDBSchema.

@@ -7,6 +7,7 @@ import type { Player } from '@/types/othello';
 import OthelloBoard from '@/components/othello-board';
 import GameInfoPanel from '@/components/game-info-panel';
 import AiPanel from '@/components/ai-panel';
+import MatchBanner from '@/components/match-banner';
 import MoveHistoryCard from '@/components/move-history-card';
 import NeuralArchitectureCard from '@/components/neural-architecture-card';
 import GameReviewDialog from '@/components/game-review-dialog';
@@ -44,9 +45,7 @@ export default function Home() {
   }, [game.history, clearSuggestion]);
 
   useEffect(() => {
-    if (game.gameState === 'menu') {
-      clearAiFeedback();
-    }
+    if (game.gameState === 'menu') clearAiFeedback();
   }, [game.gameState, clearAiFeedback]);
 
   const handleStartPlayerVsAi = async (player: Player) => {
@@ -57,6 +56,11 @@ export default function Home() {
   const handleStartAiVsAi = async () => {
     clearAiFeedback();
     await game.startAiVsAiGame();
+  };
+
+  const handleLoadOrJoin = async (id: string) => {
+    clearAiFeedback();
+    await game.loadGameById(id);
   };
 
   const handleNewTraining = () => {
@@ -78,9 +82,14 @@ export default function Home() {
     </div>
   );
 
+  const canPlayTurn =
+    !game.isSpectator &&
+    game.currentPlayer === game.userPlayer &&
+    game.gameState === 'playing';
+
   return (
     <div className="min-h-screen bg-background text-foreground p-4 sm:p-6 lg:p-8 font-body">
-      <header className="mb-8 text-center">
+      <header className="mb-6 text-center">
         <div className="flex items-center justify-center gap-4">
           <Bot className="w-10 h-10 text-primary" />
           <h1 className="text-4xl sm:text-5xl font-bold font-headline tracking-tighter text-primary">
@@ -88,13 +97,10 @@ export default function Home() {
           </h1>
         </div>
         <p className="text-muted-foreground mt-2">
-          Observe, Learn, and Play against a learning Othello AI.
+          Observe, Learn, and Play Othello against AI or friends online.
         </p>
         <div className="mt-4 flex flex-wrap items-center justify-center gap-3">
-          <Link
-            href="/about"
-            className="text-sm text-primary hover:underline flex items-center justify-center gap-1"
-          >
+          <Link href="/about" className="text-sm text-primary hover:underline flex items-center gap-1">
             <Info className="w-4 h-4" />
             About this App
           </Link>
@@ -111,16 +117,27 @@ export default function Home() {
             <Button
               size="sm"
               disabled={game.loadingSavedGame}
-              onClick={async () => {
-                clearAiFeedback();
-                await game.loadGameById(game.activeGames[0]._id);
-              }}
+              onClick={() => handleLoadOrJoin(game.activeGames[0]._id)}
             >
               Resume Active Game ({game.activeGames[0].moveCount} moves)
             </Button>
           )}
         </div>
       </header>
+
+      <MatchBanner
+        gameId={game.gameId}
+        gameState={game.gameState}
+        gameMode={game.gameMode}
+        userPlayer={game.userPlayer}
+        isSpectator={game.isSpectator}
+        roomPlayers={game.roomPlayers}
+        score={game.score}
+        moveCount={game.history.length - 1}
+        loadingMatch={game.loadingSavedGame}
+        isRecovering={game.isRecovering}
+        onLoadOrJoinMatch={handleLoadOrJoin}
+      />
 
       <main className="grid grid-cols-1 lg:grid-cols-12 gap-6 max-w-7xl mx-auto">
         <div className="lg:col-span-3 space-y-6">
@@ -132,7 +149,14 @@ export default function Home() {
             score={game.score}
             onStartPlayerVsAi={handleStartPlayerVsAi}
             onStartAiVsAi={handleStartAiVsAi}
+            onCreateOnlineRoom={async (color) => {
+              clearAiFeedback();
+              await game.createOnlineRoom(color);
+            }}
+            onJoinOnlineRoom={handleLoadOrJoin}
             userPlayer={game.userPlayer}
+            isSpectator={game.isSpectator}
+            roomPlayers={game.roomPlayers}
             aiIsThinking={game.aiIsThinking}
             difficulty={game.difficulty}
             onDifficultyChange={game.setDifficulty}
@@ -162,12 +186,8 @@ export default function Home() {
                 visualization={ai.visualization}
                 visualizationLoading={ai.visualizationLoading}
                 onNewTraining={handleNewTraining}
-                isPlayerTurn={
-                  game.gameMode === 'playerVsAi' &&
-                  game.currentPlayer === game.userPlayer &&
-                  game.gameState === 'playing'
-                }
-                gameMode={game.gameMode}
+                isPlayerTurn={game.gameMode === 'playerVsAi' && canPlayTurn}
+                gameMode={game.gameMode === 'onlinePvP' ? 'playerVsAi' : game.gameMode}
               />
             </CardContent>
           </Card>
@@ -177,7 +197,7 @@ export default function Home() {
           <OthelloBoard
             board={game.board}
             onCellClick={game.handleCellClick}
-            validMoves={game.currentPlayer === game.userPlayer ? game.validMoves : []}
+            validMoves={!game.isSpectator && game.currentPlayer === game.userPlayer ? game.validMoves : []}
             player={game.userPlayer}
             suggestedMove={ai.suggestion?.move ?? null}
             lastMove={game.lastMove}
@@ -210,10 +230,7 @@ export default function Home() {
       <SavedGamesDialog
         open={game.isSavedGamesOpen}
         onOpenChange={game.setIsSavedGamesOpen}
-        onLoadGame={async (id) => {
-          clearAiFeedback();
-          await game.loadGameById(id);
-        }}
+        onLoadGame={handleLoadOrJoin}
         loadingGame={game.loadingSavedGame}
         activeGameId={game.gameId}
       />

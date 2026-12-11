@@ -19,13 +19,44 @@ export function getMockGamesSnapshot(): StoredGameDoc[] {
   }));
 }
 
+function getNestedValue(obj: Record<string, unknown>, dotPath: string): unknown {
+  return dotPath.split('.').reduce<unknown>((acc, key) => {
+    if (acc && typeof acc === 'object' && key in (acc as Record<string, unknown>)) {
+      return (acc as Record<string, unknown>)[key];
+    }
+    return undefined;
+  }, obj);
+}
+
+function setNestedValue(obj: Record<string, unknown>, dotPath: string, value: unknown): void {
+  const parts = dotPath.split('.');
+  let cursor: Record<string, unknown> = obj;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const key = parts[i];
+    if (!cursor[key] || typeof cursor[key] !== 'object') {
+      cursor[key] = {};
+    } else {
+      cursor[key] = { ...(cursor[key] as Record<string, unknown>) };
+    }
+    cursor = cursor[key] as Record<string, unknown>;
+  }
+  cursor[parts[parts.length - 1]] = value;
+}
+
 function matchesFilter(doc: StoredGameDoc, filter: Record<string, unknown>): boolean {
   for (const [key, expected] of Object.entries(filter)) {
-    const actual = doc[key as keyof StoredGameDoc];
+    const actual = key.includes('.')
+      ? getNestedValue(doc as unknown as Record<string, unknown>, key)
+      : doc[key as keyof StoredGameDoc];
+
     if (expected instanceof ObjectId) {
       if (!(actual instanceof ObjectId) || !actual.equals(expected)) {
         return false;
       }
+    } else if (expected && typeof expected === 'object' && !Array.isArray(expected)) {
+      const ops = expected as Record<string, unknown>;
+      if ('$ne' in ops && actual === ops.$ne) return false;
+      if ('$size' in ops && (!Array.isArray(actual) || actual.length !== ops.$size)) return false;
     } else if (actual !== expected) {
       return false;
     }
@@ -88,7 +119,13 @@ class InMemoryGamesCollection {
     }
 
     if (update.$set) {
-      Object.assign(existing, update.$set);
+      for (const [key, val] of Object.entries(update.$set)) {
+        if (key.includes('.')) {
+          setNestedValue(existing as unknown as Record<string, unknown>, key, val);
+        } else {
+          (existing as unknown as Record<string, unknown>)[key] = val;
+        }
+      }
     }
 
     store[idx] = existing;

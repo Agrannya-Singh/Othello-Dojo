@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect, useMemo, useCallback, type MutableRefObject } from 'react';
-import type { BoardState, Move, Player } from '@/types/othello';
+import type { BoardState, GameMode, Move, Player } from '@/types/othello';
 import type { HistoryEntry } from '@/lib/game-history';
 import { applyMove, boardToString, getOpponent, getScore, getValidMoves } from '@/lib/othello';
 import { minimax } from '@/lib/minimax';
@@ -17,7 +17,7 @@ interface UseOthelloAiOptions {
   currentPlayer: Player;
   userPlayer: Player | null;
   gameState: 'menu' | 'playing' | 'gameOver';
-  gameMode: 'playerVsAi' | 'aiVsAi';
+  gameMode: GameMode;
   difficulty: number;
   ai1Difficulty: number;
   ai2Difficulty: number;
@@ -118,7 +118,7 @@ export function useOthelloAi({
   ]);
 
   const handleSuggestMove = async () => {
-    if (gameMode === 'aiVsAi' || !userPlayer) return;
+    if (gameMode !== 'playerVsAi' || !userPlayer) return;
     setSuggestionLoading(true);
     setSuggestion(null);
 

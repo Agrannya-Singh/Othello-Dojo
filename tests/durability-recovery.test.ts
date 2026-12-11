@@ -9,6 +9,12 @@ import {
   abandonGame,
 } from '@/app/actions/gameActions';
 import {
+  createOnlineRoom,
+  joinOnlineRoom,
+  pollOnlineRoom,
+  submitOnlineMove,
+} from '@/app/actions/roomActions';
+import {
   advanceGameWithMove,
   createInitialHistory,
   reconstructGameFromMoveHistory,
@@ -218,5 +224,59 @@ describe('game durability & user-behavior recovery', () => {
     );
     assert.deepEqual(safe.score, { black: 2, white: 2 });
     assert.equal(safe.currentPlayer, 'black');
+  });
+
+  it('online room supports 2-player joining, seat recovery on reconnect, and spectator overflow', async () => {
+    const hostId = 'client-host-1';
+    const guestId = 'client-guest-2';
+    const watcherId = 'client-watcher-3';
+
+    const created = await createOnlineRoom('black', hostId);
+    assert.equal(created.success, true);
+    if (!created.success) return;
+
+    // Guest joins open white seat
+    const guestJoin = await joinOnlineRoom(created.roomId, guestId);
+    assert.equal(guestJoin.success, true);
+    if (!guestJoin.success) return;
+    assert.equal(guestJoin.assignedColor, 'white');
+    assert.equal(guestJoin.game.roomPlayers?.blackJoined, true);
+    assert.equal(guestJoin.game.roomPlayers?.whiteJoined, true);
+
+    // Host closes tab and reconnects with same clientId -> gets black seat back
+    const hostReconnect = await joinOnlineRoom(created.roomId, hostId);
+    assert.equal(hostReconnect.success, true);
+    if (hostReconnect.success) {
+      assert.equal(hostReconnect.assignedColor, 'black');
+    }
+
+    // 3rd user becomes spectator
+    const spectatorJoin = await joinOnlineRoom(created.roomId, watcherId);
+    assert.equal(spectatorJoin.success, true);
+    if (spectatorJoin.success) {
+      assert.equal(spectatorJoin.assignedColor, null);
+    }
+
+    // Host (black) submits move 0; guest cannot hijack black's move or duplicate move count
+    const hijack = await submitOnlineMove(created.roomId, guestId, 0, [
+      { player: 'black', move: { row: 2, col: 3 } },
+    ]);
+    assert.equal(hijack.success, false);
+
+    const validMove = await submitOnlineMove(created.roomId, hostId, 0, [
+      { player: 'black', move: { row: 2, col: 3 } },
+    ]);
+    assert.equal(validMove.success, true);
+
+    const staleCount = await submitOnlineMove(created.roomId, guestId, 0, [
+      { player: 'white', move: { row: 2, col: 2 } },
+    ]);
+    assert.equal(staleCount.success, false);
+
+    const polled = await pollOnlineRoom(created.roomId);
+    assert.equal(polled.success, true);
+    if (polled.success) {
+      assert.equal(polled.game.moveHistory.length, 1);
+    }
   });
 });
