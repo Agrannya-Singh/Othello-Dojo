@@ -1,166 +1,124 @@
-# Othello Dojo
+# OthelloAI Dojo
 
-A full-stack Next.js Othello (Reversi) arena combining client-side **ONNX neural inference**, **Minimax alpha-beta search**, **Gemini tactical analysis**, **online 2-player rooms**, and **crash-proof browser-to-MongoDB session recovery** with least-privilege access scoping.
+> Full-stack Othello (Reversi) platform built with **Next.js 15**, **MongoDB**, **ONNX Runtime Web**, and **Google Gemini** — featuring crash-resilient session recovery, 2-player online rooms, client-side ResNet-8 neural inference, and alpha-beta Minimax opponents.
 
 ---
 
-## Architecture Overview
+## Core Architecture
 
 ```mermaid
 flowchart LR
   UI["Next.js App Router UI<br/>(MatchBanner, Board, Modals)"]
-  Cache["Browser Cache<br/>(localStorage + sessionStorage)"]
-  ONNX["ONNX Runtime Web (WASM)<br/>ResNet-8 CNN V3"]
-  Minimax["Alpha-Beta Engine<br/>(Levels 1–5)"]
-  Actions["Next.js Server Actions<br/>(gameActions / roomActions)"]
-  Mongo[("MongoDB Atlas<br/>games collection + Indexes")]
-  Gemini["@google/genai<br/>(Structured JSON Coaching)"]
+  Cache["Browser Cache<br/>localStorage + sessionStorage"]
+  ONNX["ONNX Runtime Web (WASM)<br/>othello_model_final.onnx"]
+  Actions["Next.js Server Actions<br/>gameActions / roomActions"]
+  Mongo["MongoDB<br/>games collection + partial/compound indexes"]
+  Gemini["@google/genai<br/>Decision Explainer & Post-Game Coach"]
 
   UI <--> Cache
   UI --> ONNX
-  UI --> Minimax
-  UI <--> Actions
-  Actions <--> Mongo
-  Actions <--> Gemini
+  UI --> Actions
+  Actions --> Mongo
+  UI --> Gemini
 ```
 
 ---
 
-## Key Engineering Highlights
+## 1. Crash-Resilient Session Recovery & Durability
 
-### 1. Crash-Proof Session Recovery & FIFO Sync
-Accidental tab closes, refreshes, or mid-flight network interruptions never drop an active match.
+Designed so refreshing or accidentally closing a browser tab mid-game never loses moves or leaves orphaned cache state:
 
-- **Dual-Storage Browser Cache (`src/lib/session-cache.ts`):** Every active match writes its `gameId`, mode, difficulties, and `moveHistory` (plus a persistent `othello_dojo_client_id_v1` identity and recent `othello_dojo_my_games_v1` IDs) redundantly to both `localStorage` and `sessionStorage`, surviving tab closures or blocked storage backends.
-- **Startup Cache-First Reconciliation (`src/hooks/use-session-recovery.ts`):** On page load, `useSessionRecovery` supports two paths:
-  1. `/?gameId=<id>` URL deep-links (automatically joining an `onlinePvP` room or loading a solo match).
-  2. Automatic recovery of an `in_progress` cached session. Using `reconcileCachedWithDb(cached, dbGame)`:
-     - If MongoDB already marked the match `completed` or `abandoned`, stale cache is cleared automatically.
-     - If browser cache holds trailing unsaved moves ahead of MongoDB (`isPrefixOf(dbMoves, cachedMoves)`), those delta moves are replayed locally and re-synced to MongoDB.
-     - If no `gameId` existed yet (tab closed right at game start), a new MongoDB document is minted with all cached moves attached.
-- **Ordered Persistence Queue (`src/hooks/use-othello-persistence.ts`):** All MongoDB writes (`createGame`, `addMovesToGame`, `undoMovesInGame`, `concludeGame`, `abandonGame`) execute strictly sequentially over a Promise chain (`enqueueDbOp`) guarded by a monotonic `gameSessionRef` token to prevent out-of-order race conditions on fast moves or resets.
-- **Indexed Active Match Queries (`src/lib/game-indexes.ts`):** MongoDB queries run against automatic single-init indexes: a partial index `idx_active_games_updated_at` (`{ updatedAt: -1 }` filtered on `status: 'in_progress'`) and compound indexes on `(status, updatedAt)` and `(ownerClientId, status, updatedAt)`.
-
-```mermaid
-sequenceDiagram
-  participant Tab as Browser Tab
-  participant Cache as localStorage / sessionStorage
-  participant DB as MongoDB (games)
-
-  Tab->>Cache: Every move persisted immediately + queued in FIFO DB chain
-  Note over Tab: Tab closes mid-save (move N still in flight)
-  Tab->>Cache: Re-open page -> reads in_progress cache
-  Tab->>DB: getGameById(gameId)
-  DB-->>Tab: status: in_progress (moves 1..N-1)
-  Tab->>Tab: reconcileCachedWithDb() finds missing move N
-  Tab->>DB: addMovesToGame([move N])
-  Tab->>Tab: Reconstruct full board via replay
-```
-
-### 2. Peer-to-Peer Style Online Rooms (`onlinePvP`)
-Two players (plus spectators) can play live across browsers using a shareable 24-character Room/Match ID (`/?gameId=<roomId>`) in the top `MatchBanner` (`src/components/match-banner.tsx`).
-
-- **Serverless-Safe Room State (`src/app/actions/roomActions.ts`):** Instead of brittle WebRTC NAT traversal or stateful WebSocket servers (which drop on Vercel serverless functions), room membership, seat locks, turn order, and optimistic concurrency live atomically in MongoDB.
-- **Atomic Seat Assignment & Reconnect Recovery:**
-  - Host selects `black` or `white`; `createOnlineRoom` records `blackClientId` / `whiteClientId`.
-  - When a second browser calls `joinOnlineRoom(roomId, clientId)`, an atomic `updateOne({ 'roomPlayers.whiteJoined': { $ne: true } })` claims the open seat.
-  - Reconnecting with the same `clientId` restores the player's original seat; a 3rd+ client enters cleanly as a read-only **Spectator**.
-- **Move Concurrency & Live Sync (`src/hooks/use-online-room.ts`):** `submitOnlineMove` guards against double-moves or race conditions via `{ _id, moveHistory: { $size: expectedMoveCount } }` and verifies the caller's `clientId` matches the active turn color. Clients poll `pollOnlineRoom` every `1200ms` (with single-flight request locking) to apply opponent moves cleanly.
-
-### 3. Least-Privilege Access & Data Scoping
-Browser clients never trust-leak private identifiers or other users' private solo matches:
-
-- **Token Stripping (`src/lib/game-serializer.ts`):** `serializeGameDocument` omits `ownerClientId`, `roomPlayers.blackClientId`, and `roomPlayers.whiteClientId` before returning game payloads to clients, exposing only public `blackJoined` / `whiteJoined` flags.
-- **Scoped Queries & Mutations (`src/app/actions/gameActions.ts`):** `listBrowserGames` requires a non-empty `clientId` and returns only matches owned by (`ownerClientId === clientId`) or joined by (`roomPlayers.blackClientId` / `whiteClientId`) that browser (legacy unowned docs require explicit presence in `cachedGameIds`). `undoMovesInGame` and `abandonGame` validate caller authorization before mutating state.
-
-### 4. Neural Model Deployment & Hybrid AI
-`Othello-Dojo` supports three complementary AI systems:
-
-| Mode / Level | Engine | Execution | Implementation |
-| :--- | :--- | :--- | :--- |
-| **Levels 1–5** | Minimax + Alpha-Beta Pruning | Client-side TypeScript | `src/lib/minimax.ts` |
-| **Level 6 (Trained CNN)** | PyTorch ResNet-8 CNN V3 (`othello_model_final.onnx`) | Browser WASM via `onnxruntime-web` | `src/lib/cnn-model.ts` |
-| **AI Coach / Review** | Google Gemini (`gemini-flash-latest` fallback chain) | Server Actions (`@google/genai`) | `src/ai/gemini.ts`, `src/ai/flows/` |
-
-- **Zero-Backend ML Inference:** `public/models/othello_model_final.onnx` is preloaded asynchronously in the browser via `onnxruntime-web` (`wasm` execution provider with CDN WASM assets from `jsdelivr`), encoding `[1, 2, 8, 8]` tensors (Channel 0 = current player, Channel 1 = opponent), masking illegal moves out of the 64 policy logits, and reporting win probability from the `value` head.
-- **Resilient Gemini Coaching:** `generateStructuredJson` (`src/ai/gemini.ts`) accepts any standard key name (`GEMINI_API_KEY`, `GOOGLE_AI_API_KEY`, `GOOGLE_GENAI_API_KEY`, `GOOGLE_API_KEY`), requests schema-enforced JSON, and falls back to tactical heuristics if offline or unconfigured.
+- **Dual Browser Mirror ([`src/lib/session-cache.ts`](src/lib/session-cache.ts)):**
+  - Every move mirrors the active match (`gameId`, mode, player colors, difficulty, `moveHistory`, `status`) into both `localStorage` and `sessionStorage` (`othello_dojo_active_session_v1`), falling back automatically if one storage mechanism is blocked or cleared.
+  - Maintains a persistent per-browser `clientId` (`othello_dojo_client_id_v1`) and recent match list (`othello_dojo_my_games_v1`).
+- **Auto-Recovery & DB Reconciliation on Mount ([`src/hooks/use-session-recovery.ts`](src/hooks/use-session-recovery.ts)):**
+  - Supports deep links (`/?gameId=<id>`) or reads the cached in-progress session on page load and queries MongoDB.
+  - Runs `reconcileCachedWithDb(cached, dbGame)`:
+    - If MongoDB already marked the match `completed` or `abandoned`, stale browser cache is cleared automatically.
+    - If the tab closed while trailing move writes were still in flight (`cached.moveHistory` extends `dbGame.moveHistory`), the missing trailing moves are synced back to MongoDB and full state is reconstructed via [`reconstructGameFromMoveHistory`](src/lib/game-history.ts).
+- **Ordered Persistence Queue ([`src/hooks/use-othello-persistence.ts`](src/hooks/use-othello-persistence.ts)):**
+  - Serializes `createGame`, `addMovesToGame`, `undoMovesInGame`, `abandonGame`, and `concludeGame` through an in-order async promise queue (`enqueueDbOp`) guarded by `gameSessionRef` tokens so rapid moves, undos, and game resets never race out of order.
+- **Full History & Turn-Skip Fidelity ([`src/lib/game-history.ts`](src/lib/game-history.ts)):**
+  - Forced passes (`move: null`) and compound AI/user undos are stored explicitly in `moveHistory` and synced atomically to MongoDB (`$push: { $each }` / `$slice`).
 
 ---
 
-## Project Structure
+## 2. Online 2-Player Rooms & Synchronization
 
-```text
-src/
-├── app/
-│   ├── page.tsx                  # Orchestrates hooks, board, banner, and dialogs
-│   └── actions/
-│       ├── gameActions.ts        # Scoped CRUD, atomic move appends, undo, abandon
-│       └── roomActions.ts        # Online PvP room creation, seat joins, polling
-├── ai/
-│   ├── gemini.ts                 # @google/genai client & structured JSON helper
-│   └── flows/                    # Move explanation & post-game analysis actions
-├── components/
-│   ├── match-banner.tsx          # Match ID badge, share link, and Load/Join bar
-│   ├── othello-board.tsx         # Interactive 8x8 board with legal move hints
-│   └── saved-games-dialog.tsx    # Scoped active/history game browser
-├── hooks/
-│   ├── use-othello-game.ts       # Core local state & move/undo handlers
-│   ├── use-othello-persistence.ts# FIFO DB write queue & browser cache sync
-│   ├── use-session-recovery.ts   # Startup URL & cache-to-MongoDB reconciliation
-│   ├── use-online-room.ts        # 1.2s polling loop for onlinePvP matches
-│   └── use-othello-ai.ts         # ONNX CNN V3, Minimax, and Gemini coach wiring
-└── lib/
-    ├── othello.ts                # Pure 8x8 Othello rules & disc flipping
-    ├── game-history.ts           # Deterministic replay & skip-aware undo logic
-    ├── minimax.ts                # Alpha-beta search heuristic engine
-    ├── cnn-model.ts              # ONNX Runtime Web loader & [1,2,8,8] inference
-    ├── session-cache.ts          # localStorage/sessionStorage + cache reconciler
-    ├── database.ts               # Pooled MongoDB client & auto-reconnect wrapper
-    ├── game-indexes.ts           # Partial & compound MongoDB index bootstrap
-    └── game-serializer.ts        # Safe serialization (strips private client IDs)
-tests/                            # Offline Jiti + in-memory MongoDB test suite
-```
+Play peer-to-peer online matches via shareable Match IDs or deep links without WebRTC NAT/firewall fragility:
+
+- **Room Creation & Atomic Seat Claiming ([`src/app/actions/roomActions.ts`](src/app/actions/roomActions.ts)):**
+  - `createOnlineRoom(hostColor, clientId)` initializes an `onlinePvP` document in MongoDB assigning the host's seat (`blackClientId` or `whiteClientId`).
+  - `joinOnlineRoom(roomId, clientId)` uses conditional atomic `$set` filters (`{ _id, 'roomPlayers.whiteJoined': { $ne: true } }`) to prevent race conditions when claiming the open seat.
+  - Reconnecting with the same `clientId` restores the player's original color seat; a 3rd+ visitor joins cleanly as a read-only spectator (`assignedColor: null`).
+- **Optimistic Concurrency & Live Polling ([`src/hooks/use-online-room.ts`](src/hooks/use-online-room.ts)):**
+  - `submitOnlineMove(roomId, clientId, expectedMoveCount, moves)` validates seat ownership (`black`/`white` turn matching) and checks `expectedMoveCount === current.moveHistory.length` (with `{ moveHistory: { $size: expectedMoveCount } }`) to reject stale or duplicate submissions.
+  - Clients poll `pollOnlineRoom(roomId)` every `1200ms` (with overlap protection) and sync board state & seat status (`RoomPlayers`) in real time.
+- **Top Match Banner ([`src/components/match-banner.tsx`](src/components/match-banner.tsx)):**
+  - Displays the active MongoDB Match ID, one-click ID copy and shareable URL (`/?gameId=...`), quick Match/Room ID join box, and live Black/White seat connection badges.
 
 ---
 
-## Getting Started
+## 3. MongoDB Indexing & Least-Privilege Access
+
+- **Automated Index Initialization ([`src/lib/game-indexes.ts`](src/lib/game-indexes.ts)):**
+  - `ensureGameIndexes` creates indexes once per server lifecycle on the `games` collection:
+    - `idx_active_games_updated_at`: partial index `{ updatedAt: -1 }` where `status: 'in_progress'`
+    - `idx_games_status_updated_at`: `{ status: 1, updatedAt: -1 }`
+    - `idx_games_owner_status_updated_at`: `{ ownerClientId: 1, status: 1, updatedAt: -1 }`
+    - `idx_games_updated_at_desc`: `{ updatedAt: -1 }`
+- **Least-Privilege Scoping & Token Stripping ([`src/app/actions/gameActions.ts`](src/app/actions/gameActions.ts), [`src/lib/game-serializer.ts`](src/lib/game-serializer.ts)):**
+  - `listBrowserGames(clientId, cachedGameIds, filter)` requires a non-empty `clientId` and returns only matches owned by `ownerClientId === clientId` or joined via `roomPlayers.blackClientId` / `whiteClientId` (plus legacy unowned `ownerClientId: null` docs matching browser cache — supplying another player's `gameId` does not grant list access).
+  - `undoMovesInGame` and `abandonGame` verify `isAuthorizedForGame` against `clientId`.
+  - `serializeGameDocument` strips private client tokens (`ownerClientId`, `roomPlayers.blackClientId`, `roomPlayers.whiteClientId`) from all responses, exposing only `blackJoined` / `whiteJoined` booleans.
+
+---
+
+## 4. Model Deployment & Hybrid AI Architecture
+
+| Level / Engine | Implementation | Runtime |
+|---|---|---|
+| **Levels 1–5 (Search AI)** | Alpha-beta Minimax (`evaluateBoard` weighing corners `50`, X-squares `-30`, mobility `5`, edges `5`, piece count) | Client CPU ([`src/lib/minimax.ts`](src/lib/minimax.ts)) |
+| **Level 6 (ResNet-8 CNN V3)** | Pre-trained 8-block PyTorch ResNet (`[1, 2, 8, 8]` own/opponent tensor -> `policy_logits` & `value`), exported to ONNX | Browser WASM via `onnxruntime-web` ([`public/models/othello_model_final.onnx`](public/models/othello_model_final.onnx), [`src/lib/cnn-model.ts`](src/lib/cnn-model.ts)) |
+| **Generative Coaching** | Structured JSON decision explanations & post-game analysis using Google Gemini (`@google/genai`) with Flash model fallback | Next.js Server Actions ([`src/ai/gemini.ts`](src/ai/gemini.ts), [`src/ai/flows/`](src/ai/flows/)) |
+
+- **ONNX Runtime Deployment:** [`src/lib/cnn-model.ts`](src/lib/cnn-model.ts) preloads `/models/othello_model_final.onnx` in the background using the `wasm` execution provider (with CDN WASM path `onnxruntime-web@1.22.0`), encodes `[1, 2, 8, 8]` `float32` tensors under key `board_input`, masks illegal squares out of `policy_logits`, and reports win-probability estimates from the `value` head.
+
+---
+
+## Local Development & Environment Setup
 
 ### Prerequisites
-- Node.js 18+
-- MongoDB Atlas URI (or local MongoDB instance)
-- Optional: Gemini API key from [Google AI Studio](https://aistudio.google.com/)
+- Node.js 18+ and npm
+- MongoDB Atlas cluster or local MongoDB instance
+- Optional: Gemini API key for Move Decision Visualization and Post-Game Analysis
 
-### Setup & Local Development
+### Environment Variables (`.env.local`)
 
-1. **Install dependencies:**
-   ```bash
-   npm install
-   ```
+```env
+# MongoDB (Required)
+MONGODB_URI=mongodb+srv://<user>:<password>@<cluster>.mongodb.net/othello_dojo?retryWrites=true&w=majority
+MONGODB_DB_NAME=othello_dojo
 
-2. **Configure `.env.local`:**
-   ```env
-   MONGODB_URI=mongodb+srv://<user>:<password>@<cluster>.mongodb.net/othello_dojo?retryWrites=true&w=majority
-   MONGODB_DB_NAME=othello_dojo
+# Optional Connection Pool Tuning
+MONGODB_MAX_POOL_SIZE=10
+MONGODB_MIN_POOL_SIZE=1
+MONGODB_MAX_IDLE_TIME_MS=30000
+MONGODB_CONNECT_TIMEOUT_MS=10000
+MONGODB_SOCKET_TIMEOUT_MS=45000
 
-   # Used by AI tactical visualization & post-game review
-   GEMINI_API_KEY=your_gemini_api_key
-   ```
-
-3. **Run development server (`http://localhost:9002`):**
-   ```bash
-   npm run dev
-   ```
-
-### Verification Commands
-
-```bash
-npm test       # Runs unit, DB durability, room sync, and least-privilege tests (in-memory Mongo mock)
-npm run typecheck
-npm run build
+# Gemini Coaching Flows (resolves GEMINI_API_KEY, GOOGLE_AI_API_KEY, GOOGLE_GENAI_API_KEY, or GOOGLE_API_KEY)
+GEMINI_API_KEY=your_gemini_api_key
+# Optional override (defaults to trying gemini-flash-latest -> gemini-3-flash-preview -> gemini-2.5-flash)
+GEMINI_MODEL=gemini-flash-latest
 ```
 
----
+### Scripts
 
-## Vercel Deployment Notes
-- Set `MONGODB_URI`, `MONGODB_DB_NAME` (defaults to DB path in URI or `othello_dojo` if omitted), and `GEMINI_API_KEY` (or `GOOGLE_AI_API_KEY`) in **Vercel Project Settings → Environment Variables**.
-- `public/models/othello_model_final.onnx` is served statically from Vercel Edge; ONNX Runtime WASM binaries load on demand client-side without inflating serverless function bundle sizes.
+```bash
+npm install
+npm run dev         # Start local Next.js Turbopack dev server on http://localhost:9002
+npm test            # Run all unit, DB-action, durability, recovery, and auth tests (node tests/run-tests.mjs)
+npm run typecheck   # Run strict TypeScript check (tsc --noEmit)
+npm run build       # Create production Next.js build
+```
