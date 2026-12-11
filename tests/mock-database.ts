@@ -68,6 +68,10 @@ function matchesClause(doc: Record<string, unknown>, filter: Record<string, unkn
         );
         if (!matched) return false;
       }
+    } else if (expected === null) {
+      if (actual !== null && actual !== undefined) {
+        return false;
+      }
     } else if (actual !== expected) {
       return false;
     }

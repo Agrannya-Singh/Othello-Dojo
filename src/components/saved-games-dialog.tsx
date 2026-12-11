@@ -82,7 +82,7 @@ export default function SavedGamesDialog({
 
   const handleDismiss = async (gameId: string) => {
     removeBrowserGameId(gameId);
-    await abandonGame(gameId);
+    await abandonGame(gameId, getOrCreateClientId());
     setGames((prev) => prev.filter((g) => g._id !== gameId));
   };
 

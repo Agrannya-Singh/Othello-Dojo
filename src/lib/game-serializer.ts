@@ -32,7 +32,6 @@ export function serializeGameDocument(game: WithId<GameDocument>): SerializedGam
         ? 'aiVsAi'
         : 'playerVsAi',
     userPlayer: game.userPlayer === 'black' || game.userPlayer === 'white' ? game.userPlayer : null,
-    ...(game.ownerClientId && { ownerClientId: game.ownerClientId }),
     ...(typeof game.difficulty === 'number' && { difficulty: game.difficulty }),
     ...(game.aiDifficulties && {
       aiDifficulties: {
@@ -44,8 +43,6 @@ export function serializeGameDocument(game: WithId<GameDocument>): SerializedGam
       roomPlayers: {
         blackJoined: Boolean(game.roomPlayers.blackJoined),
         whiteJoined: Boolean(game.roomPlayers.whiteJoined),
-        blackClientId: game.roomPlayers.blackClientId ?? null,
-        whiteClientId: game.roomPlayers.whiteClientId ?? null,
       },
     }),
     moveHistory: normalizeMoveHistory(game.moveHistory),

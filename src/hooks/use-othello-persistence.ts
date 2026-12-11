@@ -138,7 +138,7 @@ export function useOthelloPersistence(toast: ToastFn) {
       enqueueDbOp(async () => {
         const currentDbGameId = activeGameIdRef.current;
         if (!currentDbGameId || gameSessionRef.current !== sessionToken) return;
-        const result = await undoMovesInGame(currentDbGameId, movesToUndo);
+        const result = await undoMovesInGame(currentDbGameId, movesToUndo, getOrCreateClientId());
         if (!result.success) {
           toast({
             title: 'Database Sync Warning',
@@ -155,7 +155,7 @@ export function useOthelloPersistence(toast: ToastFn) {
     (targetGameId: string | null) => {
       if (!targetGameId) return;
       enqueueDbOp(async () => {
-        await abandonGame(targetGameId);
+        await abandonGame(targetGameId, getOrCreateClientId());
       });
     },
     [enqueueDbOp]

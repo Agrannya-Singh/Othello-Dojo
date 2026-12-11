@@ -122,8 +122,9 @@ export async function listActiveGames(limit = 15) {
 }
 
 /**
- * Returns only games belonging to this browser (via clientId ownership, online seat,
- * or cached browser Match IDs) so users never see unrelated global sessions.
+ * Least-privilege listing: requires a non-empty clientId and returns ONLY games
+ * owned by or seated for this client (plus legacy unowned games in browser cache).
+ * Even if another user's gameId is injected into cachedGameIds, it is denied.
  */
 export async function listBrowserGames(
   clientId: string,
@@ -132,25 +133,22 @@ export async function listBrowserGames(
   limit = 15
 ) {
   const trimmedClientId = clientId.trim();
+  if (!trimmedClientId) {
+    return { success: true as const, games: [] as GameSummary[] };
+  }
+
   const validObjectIds = cachedGameIds
     .filter((id) => ObjectId.isValid(id))
     .slice(0, 30)
     .map((id) => new ObjectId(id));
 
-  if (!trimmedClientId && validObjectIds.length === 0) {
-    return { success: true as const, games: [] as GameSummary[] };
-  }
-
-  const ownershipClauses: Array<Record<string, unknown>> = [];
-  if (trimmedClientId) {
-    ownershipClauses.push(
-      { ownerClientId: trimmedClientId },
-      { 'roomPlayers.blackClientId': trimmedClientId },
-      { 'roomPlayers.whiteClientId': trimmedClientId }
-    );
-  }
+  const ownershipClauses: Array<Record<string, unknown>> = [
+    { ownerClientId: trimmedClientId },
+    { 'roomPlayers.blackClientId': trimmedClientId },
+    { 'roomPlayers.whiteClientId': trimmedClientId },
+  ];
   if (validObjectIds.length > 0) {
-    ownershipClauses.push({ _id: { $in: validObjectIds } });
+    ownershipClauses.push({ _id: { $in: validObjectIds }, ownerClientId: null });
   }
 
   const matchStage: Record<string, unknown> = { $or: ownershipClauses };
@@ -159,6 +157,16 @@ export async function listBrowserGames(
   }
 
   return queryGameSummaries(limit, matchStage);
+}
+
+function isAuthorizedForGame(game: GameDocument, clientId?: string): boolean {
+  const trimmed = clientId?.trim();
+  if (!trimmed) return true;
+  if (!game.ownerClientId && !game.roomPlayers) return true;
+  if (game.ownerClientId === trimmed) return true;
+  if (game.roomPlayers?.blackClientId === trimmed) return true;
+  if (game.roomPlayers?.whiteClientId === trimmed) return true;
+  return false;
 }
 
 export async function addMovesToGame(gameId: string, moves: MoveHistoryItem[]) {
@@ -185,14 +193,20 @@ export async function addMoveToGame(gameId: string, moveData: z.infer<typeof Mov
   return addMovesToGame(gameId, [moveData]);
 }
 
-export async function undoMovesInGame(gameId: string, movesToUndo: number) {
+export async function undoMovesInGame(gameId: string, movesToUndo: number, clientId?: string) {
   if (!ObjectId.isValid(gameId)) return { success: false as const, message: 'Invalid game ID.' };
   try {
     const count = UndoCountSchema.parse(movesToUndo);
     const gamesCollection = await getCollection<GameDocument>('games');
     const objectId = new ObjectId(gameId);
-    const game = await gamesCollection.findOne({ _id: objectId }, { projection: { moveHistory: 1 } });
+    const game = await gamesCollection.findOne(
+      { _id: objectId },
+      { projection: { moveHistory: 1, ownerClientId: 1, roomPlayers: 1 } }
+    );
     if (!game) return { success: false as const, message: 'Game not found.' };
+    if (!isAuthorizedForGame(game, clientId)) {
+      return { success: false as const, message: 'Unauthorized: you do not own this game.' };
+    }
 
     const currentHistory = Array.isArray(game.moveHistory) ? game.moveHistory : [];
     const updatedHistory = currentHistory.slice(0, Math.max(0, currentHistory.length - count));
@@ -215,12 +229,22 @@ export async function undoMovesInGame(gameId: string, movesToUndo: number) {
   }
 }
 
-export async function abandonGame(gameId: string) {
+export async function abandonGame(gameId: string, clientId?: string) {
   if (!ObjectId.isValid(gameId)) return { success: false as const, message: 'Invalid game ID.' };
   try {
     const gamesCollection = await getCollection<GameDocument>('games');
+    const objectId = new ObjectId(gameId);
+    if (clientId?.trim()) {
+      const existing = await gamesCollection.findOne(
+        { _id: objectId },
+        { projection: { ownerClientId: 1, roomPlayers: 1 } }
+      );
+      if (existing && !isAuthorizedForGame(existing, clientId)) {
+        return { success: false as const, message: 'Unauthorized: you do not own this game.' };
+      }
+    }
     await gamesCollection.updateOne(
-      { _id: new ObjectId(gameId), status: 'in_progress' },
+      { _id: objectId, status: 'in_progress' },
       { $set: { status: 'abandoned', updatedAt: new Date() } }
     );
     return { success: true as const };

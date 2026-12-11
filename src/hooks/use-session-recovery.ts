@@ -249,9 +249,11 @@ export function useSessionRecovery({
         });
 
         enqueueDbOp(async () => {
+          const clientId = getOrCreateClientId();
           const created = await createGame({
             gameMode: cached.gameMode,
             userPlayer: cached.userPlayer,
+            ownerClientId: clientId,
             ...(cached.gameMode === 'playerVsAi' && { difficulty: cached.difficulty }),
             ...(cached.gameMode === 'aiVsAi' && {
               aiDifficulties: { ai1: cached.ai1Difficulty, ai2: cached.ai2Difficulty },
@@ -259,7 +261,7 @@ export function useSessionRecovery({
           });
           if (!created.success || !created.gameId) return;
           if (gameSessionRef.current !== activeToken) {
-            await abandonGame(created.gameId);
+            await abandonGame(created.gameId, clientId);
             return;
           }
           activeGameIdRef.current = created.gameId;

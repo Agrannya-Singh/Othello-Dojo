@@ -8,6 +8,7 @@ import {
   addMovesToGame,
   concludeGame,
   abandonGame,
+  undoMovesInGame,
 } from '@/app/actions/gameActions';
 import {
   createOnlineRoom,
@@ -281,7 +282,7 @@ describe('game durability & user-behavior recovery', () => {
     }
   });
 
-  it('listBrowserGames scopes access strictly to clientId ownership and browser-cached IDs', async () => {
+  it('listBrowserGames enforces least-privilege access by clientId ownership and joined room seat', async () => {
     const mine = await createGame({
       gameMode: 'playerVsAi',
       userPlayer: 'black',
@@ -294,27 +295,106 @@ describe('game durability & user-behavior recovery', () => {
       ownerClientId: 'browser-b',
       difficulty: 3,
     });
-    assert.equal(mine.success && stranger.success, true);
-    if (!mine.success || !stranger.success) return;
+    const legacy = await createGame({
+      gameMode: 'playerVsAi',
+      userPlayer: 'black',
+      difficulty: 1,
+    });
+    const hostedByB = await createOnlineRoom('black', 'browser-b');
+    assert.equal(
+      mine.success && stranger.success && legacy.success && hostedByB.success,
+      true
+    );
+    if (!mine.success || !stranger.success || !legacy.success || !hostedByB.success) return;
 
-    // Fresh browser with no clientId and no cached IDs sees nothing
-    const emptyRes = await listBrowserGames('', [], 'active', 10);
+    const joined = await joinOnlineRoom(hostedByB.roomId, 'browser-a');
+    assert.equal(joined.success, true);
+
+    // No clientId => sees nothing even if cached IDs are supplied
+    const emptyRes = await listBrowserGames('', [stranger.gameId, mine.gameId], 'active', 10);
     assert.equal(emptyRes.success, true);
     if (emptyRes.success) assert.equal(emptyRes.games.length, 0);
 
-    // Browser A sees only its own game, never Browser B's game
+    // Browser A sees its own game + the online room it joined, never Browser B's solo game or legacy unowned doc
     const browserARes = await listBrowserGames('browser-a', [], 'active', 10);
     assert.equal(browserARes.success, true);
     if (browserARes.success) {
-      assert.equal(browserARes.games.length, 1);
-      assert.equal(browserARes.games[0]._id, mine.gameId);
+      const ids = browserARes.games.map((g) => g._id).sort();
+      assert.deepEqual(ids, [mine.gameId, hostedByB.roomId].sort());
     }
 
-    // Passing cached game ID grants access to that explicitly cached/shared match
-    const withCachedId = await listBrowserGames('browser-a', [stranger.gameId], 'active', 10);
-    assert.equal(withCachedId.success, true);
-    if (withCachedId.success) {
-      assert.equal(withCachedId.games.length, 2);
+    // Passing another user's game ID in cachedGameIds does NOT bypass ownership check
+    const withStrangerId = await listBrowserGames('browser-a', [stranger.gameId], 'active', 10);
+    assert.equal(withStrangerId.success, true);
+    if (withStrangerId.success) {
+      assert.equal(withStrangerId.games.some((g) => g._id === stranger.gameId), false);
+      assert.equal(withStrangerId.games.length, 2);
     }
+
+    // Passing an unowned legacy game ID in cachedGameIds grants recovery access
+    const withLegacyId = await listBrowserGames('browser-a', [legacy.gameId], 'active', 10);
+    assert.equal(withLegacyId.success, true);
+    if (withLegacyId.success) {
+      assert.equal(withLegacyId.games.some((g) => g._id === legacy.gameId), true);
+      assert.equal(withLegacyId.games.length, 3);
+    }
+  });
+
+  it('strips private client tokens from serialized games and blocks unauthorized undo/abandon', async () => {
+    const ownedByB = await createGame({
+      gameMode: 'playerVsAi',
+      userPlayer: 'black',
+      ownerClientId: 'browser-b',
+      difficulty: 2,
+    });
+    assert.equal(ownedByB.success, true);
+    if (!ownedByB.success) return;
+
+    await addMovesToGame(ownedByB.gameId, [{ player: 'black', move: { row: 2, col: 3 } }]);
+
+    const room = await createOnlineRoom('black', 'browser-b');
+    assert.equal(room.success, true);
+    if (!room.success) return;
+    await joinOnlineRoom(room.roomId, 'browser-a');
+
+    // Serialized payloads must never expose ownerClientId or room seat clientIds
+    const fetchedSolo = await getGameById(ownedByB.gameId);
+    assert.equal(fetchedSolo.success, true);
+    if (fetchedSolo.success) {
+      assert.equal('ownerClientId' in fetchedSolo.game, false);
+    }
+
+    const fetchedRoom = await getGameById(room.roomId);
+    assert.equal(fetchedRoom.success, true);
+    if (fetchedRoom.success) {
+      assert.equal('ownerClientId' in fetchedRoom.game, false);
+      assert.equal(fetchedRoom.game.roomPlayers?.blackJoined, true);
+      assert.equal(fetchedRoom.game.roomPlayers?.whiteJoined, true);
+      const rawRoomPlayers = fetchedRoom.game.roomPlayers as Record<string, unknown>;
+      assert.equal('blackClientId' in rawRoomPlayers, false);
+      assert.equal('whiteClientId' in rawRoomPlayers, false);
+    }
+
+    const browserBList = await listBrowserGames('browser-b', [], 'active', 10);
+    assert.equal(browserBList.success, true);
+    if (browserBList.success) {
+      const roomDoc = browserBList.games.find((g) => g._id === room.roomId);
+      assert.ok(roomDoc);
+      assert.equal('ownerClientId' in roomDoc, false);
+    }
+
+    // Browser A cannot undo or abandon Browser B's solo game
+    const forbiddenUndo = await undoMovesInGame(ownedByB.gameId, 1, 'browser-a');
+    assert.equal(forbiddenUndo.success, false);
+
+    const forbiddenAbandon = await abandonGame(ownedByB.gameId, 'browser-a');
+    assert.equal(forbiddenAbandon.success, false);
+
+    // Browser B (the owner) can undo and abandon its own game
+    const ownerUndo = await undoMovesInGame(ownedByB.gameId, 1, 'browser-b');
+    assert.equal(ownerUndo.success, true);
+
+    const ownerAbandon = await abandonGame(ownedByB.gameId, 'browser-b');
+    assert.equal(ownerAbandon.success, true);
   });
 });
