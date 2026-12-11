@@ -27,6 +27,7 @@ async function main() {
   await jitiDefault.import(path.join(srcDir, 'lib', 'game-history.test.ts'));
   await jitiDefault.import(path.join(__dirname, 'othello-and-minimax.test.ts'));
   await jitiWithMockDb.import(path.join(__dirname, 'game-actions.test.ts'));
+  await jitiWithMockDb.import(path.join(__dirname, 'durability-recovery.test.ts'));
 
   const harness = await jitiDefault.import(harnessPath);
   await harness.runRegisteredTests();
