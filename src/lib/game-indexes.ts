@@ -24,6 +24,10 @@ export async function ensureGameIndexes(database: Db): Promise<void> {
             { name: 'idx_games_status_updated_at' }
           ),
           games.createIndex(
+            { ownerClientId: 1, status: 1, updatedAt: -1 },
+            { name: 'idx_games_owner_status_updated_at' }
+          ),
+          games.createIndex(
             { updatedAt: -1 },
             { name: 'idx_games_updated_at_desc' }
           ),

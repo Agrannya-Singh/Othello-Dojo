@@ -5,12 +5,12 @@ import type { GameMode, Player } from '@/types/othello';
 import type { GameSummary, MoveHistoryItem, RoomPlayers, SerializedGameDocument } from '@/lib/models';
 import type { ReconstructedGameState } from '@/lib/game-history';
 import {
-  getGameById, listActiveGames, createGame, addMovesToGame, concludeGame, abandonGame,
+  getGameById, listBrowserGames, createGame, addMovesToGame, concludeGame, abandonGame,
 } from '@/app/actions/gameActions';
 import { joinOnlineRoom } from '@/app/actions/roomActions';
 import {
-  clearCachedGameSession, getOrCreateClientId, readCachedGameSession,
-  reconcileCachedWithDb, updateCachedGameId,
+  clearCachedGameSession, getBrowserGameIds, getOrCreateClientId, readCachedGameSession,
+  reconcileCachedWithDb, recordBrowserGameId, removeBrowserGameId, updateCachedGameId,
 } from '@/lib/session-cache';
 import { computeWinner, type useOthelloPersistence } from '@/hooks/use-othello-persistence';
 import type { useToast } from '@/hooks/use-toast';
@@ -52,8 +52,12 @@ export function useSessionRecovery({
   } = persistence;
 
   const refreshActiveGames = useCallback(async () => {
-    const res = await listActiveGames(5);
-    if (res.success) setActiveGames(res.games);
+    const clientId = getOrCreateClientId();
+    const cachedIds = getBrowserGameIds();
+    const res = await listBrowserGames(clientId, cachedIds, 'active', 5);
+    if (res.success) {
+      setActiveGames(res.games.filter((g) => g.moveCount > 0 || g.gameMode === 'onlinePvP'));
+    }
   }, []);
 
   const loadGameById = useCallback(
@@ -92,6 +96,7 @@ export function useSessionRecovery({
           moveHistory: loaded.moveHistory,
           status: loaded.status,
         });
+        recordBrowserGameId(loaded._id);
         setIsSavedGamesOpen(false);
         toast({
           title: isOnline
@@ -155,6 +160,7 @@ export function useSessionRecovery({
             gameSessionRef.current += 1;
             boardGenerationRef.current += 1;
             const activeToken = gameSessionRef.current;
+            recordBrowserGameId(plan.game._id);
             const assignedColor: Player | null =
               'assignedColor' in dbResult
                 ? (dbResult.assignedColor as Player | null)
@@ -204,6 +210,7 @@ export function useSessionRecovery({
             dbResult.message.includes('Invalid')
           ) {
             clearCachedGameSession();
+            removeBrowserGameId(cached.gameId);
             refreshActiveGames();
             return;
           }
@@ -257,6 +264,7 @@ export function useSessionRecovery({
           }
           activeGameIdRef.current = created.gameId;
           setGameId(created.gameId);
+          recordBrowserGameId(created.gameId);
           if (!reconstructed.isGameOver) updateCachedGameId(created.gameId);
           if (cached.moveHistory.length > 0) await addMovesToGame(created.gameId, cached.moveHistory);
           if (reconstructed.isGameOver && concludedGameIdRef.current !== created.gameId) {

@@ -4,7 +4,48 @@ import type { Player } from '../types/othello';
 
 const STORAGE_KEY = 'othello_dojo_active_session_v1';
 const CLIENT_ID_KEY = 'othello_dojo_client_id_v1';
+const BROWSER_GAMES_KEY = 'othello_dojo_my_games_v1';
 let memoryClientId: string | null = null;
+
+function writeToStorages(key: string, value: string): void {
+  if (typeof window === 'undefined') return;
+  for (const storage of [window.localStorage, window.sessionStorage]) {
+    try {
+      storage.setItem(key, value);
+    } catch {
+      // Ignore storage quota or private-mode access errors
+    }
+  }
+}
+
+export function getBrowserGameIds(): string[] {
+  if (typeof window === 'undefined') return [];
+  const raw =
+    readStorageKey(window.localStorage, BROWSER_GAMES_KEY) ??
+    readStorageKey(window.sessionStorage, BROWSER_GAMES_KEY);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function recordBrowserGameId(gameId: string): void {
+  const trimmed = gameId.trim();
+  if (!trimmed || typeof window === 'undefined') return;
+  const next = [trimmed, ...getBrowserGameIds().filter((id) => id !== trimmed)].slice(0, 30);
+  writeToStorages(BROWSER_GAMES_KEY, JSON.stringify(next));
+}
+
+export function removeBrowserGameId(gameId: string): void {
+  if (typeof window === 'undefined') return;
+  const next = getBrowserGameIds().filter((id) => id !== gameId);
+  writeToStorages(BROWSER_GAMES_KEY, JSON.stringify(next));
+}
 
 export function getOrCreateClientId(): string {
   if (typeof window === 'undefined') {

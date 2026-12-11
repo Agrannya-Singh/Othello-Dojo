@@ -11,7 +11,11 @@ import {
   abandonGame,
 } from '@/app/actions/gameActions';
 import { submitOnlineMove } from '@/app/actions/roomActions';
-import { getOrCreateClientId, updateCachedGameId } from '@/lib/session-cache';
+import {
+  getOrCreateClientId,
+  recordBrowserGameId,
+  updateCachedGameId,
+} from '@/lib/session-cache';
 import { useToast } from '@/hooks/use-toast';
 
 type ToastFn = ReturnType<typeof useToast>['toast'];
@@ -48,7 +52,10 @@ export function useOthelloPersistence(toast: ToastFn) {
           await abandonGame(previousGameId);
         }
 
-        const result = await createGame(gameSettings);
+        const result = await createGame({
+          ...gameSettings,
+          ownerClientId: getOrCreateClientId(),
+        });
         if (result.success && result.gameId) {
           if (gameSessionRef.current !== sessionToken) {
             await abandonGame(result.gameId);
@@ -57,6 +64,7 @@ export function useOthelloPersistence(toast: ToastFn) {
           activeGameIdRef.current = result.gameId;
           setGameId(result.gameId);
           updateCachedGameId(result.gameId);
+          recordBrowserGameId(result.gameId);
           toast({ title: 'New Game Started', description: 'Game session is being saved.' });
         } else if (gameSessionRef.current === sessionToken) {
           toast({

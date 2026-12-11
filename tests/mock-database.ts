@@ -43,11 +43,16 @@ function setNestedValue(obj: Record<string, unknown>, dotPath: string, value: un
   cursor[parts[parts.length - 1]] = value;
 }
 
-function matchesFilter(doc: StoredGameDoc, filter: Record<string, unknown>): boolean {
+function matchesClause(doc: Record<string, unknown>, filter: Record<string, unknown>): boolean {
   for (const [key, expected] of Object.entries(filter)) {
-    const actual = key.includes('.')
-      ? getNestedValue(doc as unknown as Record<string, unknown>, key)
-      : doc[key as keyof StoredGameDoc];
+    if (key === '$or' && Array.isArray(expected)) {
+      if (!expected.some((sub) => matchesClause(doc, sub as Record<string, unknown>))) {
+        return false;
+      }
+      continue;
+    }
+
+    const actual = key.includes('.') ? getNestedValue(doc, key) : doc[key];
 
     if (expected instanceof ObjectId) {
       if (!(actual instanceof ObjectId) || !actual.equals(expected)) {
@@ -57,11 +62,21 @@ function matchesFilter(doc: StoredGameDoc, filter: Record<string, unknown>): boo
       const ops = expected as Record<string, unknown>;
       if ('$ne' in ops && actual === ops.$ne) return false;
       if ('$size' in ops && (!Array.isArray(actual) || actual.length !== ops.$size)) return false;
+      if ('$in' in ops && Array.isArray(ops.$in)) {
+        const matched = ops.$in.some((item) =>
+          item instanceof ObjectId && actual instanceof ObjectId ? item.equals(actual) : item === actual
+        );
+        if (!matched) return false;
+      }
     } else if (actual !== expected) {
       return false;
     }
   }
   return true;
+}
+
+function matchesFilter(doc: StoredGameDoc, filter: Record<string, unknown>): boolean {
+  return matchesClause(doc as unknown as Record<string, unknown>, filter);
 }
 
 function applyProjection<T extends Record<string, unknown>>(
@@ -138,9 +153,7 @@ class InMemoryGamesCollection {
     for (const stage of pipeline) {
       if ('$match' in stage && stage.$match) {
         const filter = stage.$match as Record<string, unknown>;
-        rows = rows.filter((row) =>
-          Object.entries(filter).every(([k, v]) => row[k] === v)
-        );
+        rows = rows.filter((row) => matchesClause(row, filter));
       } else if ('$sort' in stage && stage.$sort) {
         const sortSpec = stage.$sort as Record<string, 1 | -1>;
         const [[field, dir]] = Object.entries(sortSpec);

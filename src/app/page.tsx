@@ -209,7 +209,6 @@ export default function Home() {
           <MoveHistoryCard
             history={game.history}
             currentPlayer={game.currentPlayer}
-            gameId={game.gameId}
             canUndo={game.canUndo}
             canAdvancedUndo={game.canAdvancedUndo}
             onUndo={() => game.handleUndo()}

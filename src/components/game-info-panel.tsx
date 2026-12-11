@@ -212,7 +212,7 @@ export default function GameInfoPanel({
                 value={joinRoomId}
                 onChange={(e) => setJoinRoomId(e.target.value)}
                 placeholder="Room / Match ID"
-                className="font-mono text-xs"
+                className="font-mono text-xs border-white/10 focus-visible:ring-1 focus-visible:ring-white/25 focus-visible:ring-offset-0"
               />
               <Button
                 type="button"

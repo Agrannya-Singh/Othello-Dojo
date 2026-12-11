@@ -44,6 +44,7 @@ export const RoomPlayersSchema = z.object({
 export const GameDBSchema = z.object({
   gameMode: z.enum(['playerVsAi', 'aiVsAi', 'onlinePvP']),
   userPlayer: z.enum(['black', 'white']).nullable(),
+  ownerClientId: z.string().nullable().optional(),
   difficulty: z.number().optional(),
   aiDifficulties: z.object({
     ai1: z.number(),

@@ -8,7 +8,8 @@ import {
   advanceGameWithMove, createInitialHistory, reconstructGameFromMoveHistory, type HistoryEntry,
 } from '@/lib/game-history';
 import {
-  clearCachedGameSession, getOrCreateClientId, toPersistedMoveHistory, writeCachedGameSession,
+  clearCachedGameSession, getOrCreateClientId, recordBrowserGameId,
+  toPersistedMoveHistory, writeCachedGameSession,
 } from '@/lib/session-cache';
 import { createOnlineRoom as createOnlineRoomAction } from '@/app/actions/roomActions';
 import { useOthelloPersistence } from '@/hooks/use-othello-persistence';
@@ -270,6 +271,7 @@ export function useOthelloGame() {
       toast({ title: 'Room Error', description: res.message, variant: 'destructive' });
       return;
     }
+    recordBrowserGameId(res.roomId);
     applyRestoredSession({
       restoredGameId: res.roomId, gameMode: 'onlinePvP', userPlayer: res.assignedColor,
       isSpectator: false, roomPlayers: res.roomPlayers, moveHistory: [], status: 'in_progress',

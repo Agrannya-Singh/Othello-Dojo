@@ -4,6 +4,7 @@ import {
   createGame,
   getGameById,
   listActiveGames,
+  listBrowserGames,
   addMovesToGame,
   concludeGame,
   abandonGame,
@@ -277,6 +278,43 @@ describe('game durability & user-behavior recovery', () => {
     assert.equal(polled.success, true);
     if (polled.success) {
       assert.equal(polled.game.moveHistory.length, 1);
+    }
+  });
+
+  it('listBrowserGames scopes access strictly to clientId ownership and browser-cached IDs', async () => {
+    const mine = await createGame({
+      gameMode: 'playerVsAi',
+      userPlayer: 'black',
+      ownerClientId: 'browser-a',
+      difficulty: 2,
+    });
+    const stranger = await createGame({
+      gameMode: 'playerVsAi',
+      userPlayer: 'white',
+      ownerClientId: 'browser-b',
+      difficulty: 3,
+    });
+    assert.equal(mine.success && stranger.success, true);
+    if (!mine.success || !stranger.success) return;
+
+    // Fresh browser with no clientId and no cached IDs sees nothing
+    const emptyRes = await listBrowserGames('', [], 'active', 10);
+    assert.equal(emptyRes.success, true);
+    if (emptyRes.success) assert.equal(emptyRes.games.length, 0);
+
+    // Browser A sees only its own game, never Browser B's game
+    const browserARes = await listBrowserGames('browser-a', [], 'active', 10);
+    assert.equal(browserARes.success, true);
+    if (browserARes.success) {
+      assert.equal(browserARes.games.length, 1);
+      assert.equal(browserARes.games[0]._id, mine.gameId);
+    }
+
+    // Passing cached game ID grants access to that explicitly cached/shared match
+    const withCachedId = await listBrowserGames('browser-a', [stranger.gameId], 'active', 10);
+    assert.equal(withCachedId.success, true);
+    if (withCachedId.success) {
+      assert.equal(withCachedId.games.length, 2);
     }
   });
 });

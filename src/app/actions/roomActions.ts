@@ -1,7 +1,7 @@
 'use server';
 
 import { z } from 'zod';
-import { ObjectId, type WithId } from 'mongodb';
+import { ObjectId } from 'mongodb';
 import { getCollection } from '@/lib/database';
 import {
   GameDBSchema,
@@ -11,49 +11,10 @@ import {
   type RoomPlayers,
   type SerializedGameDocument,
 } from '@/lib/models';
+import { serializeGameDocument } from '@/lib/game-serializer';
 
 const ClientIdSchema = z.string().trim().min(1).max(128);
 const MoveHistoryBatchSchema = z.array(MoveHistoryItemSchema).min(1);
-
-function toIsoString(value: unknown): string {
-  if (value instanceof Date) return value.toISOString();
-  if (typeof value === 'string' && value.trim()) return value;
-  return new Date().toISOString();
-}
-
-function serializeRoomGame(game: WithId<GameDocument>): SerializedGameDocument {
-  const moves: MoveHistoryItem[] = [];
-  if (Array.isArray(game.moveHistory)) {
-    for (const item of game.moveHistory) {
-      const parsed = MoveHistoryItemSchema.safeParse(item);
-      if (parsed.success) moves.push(parsed.data);
-    }
-  }
-  const rp = game.roomPlayers;
-  return {
-    _id: game._id.toString(),
-    gameMode: game.gameMode === 'onlinePvP' ? 'onlinePvP' : game.gameMode === 'aiVsAi' ? 'aiVsAi' : 'playerVsAi',
-    userPlayer: game.userPlayer === 'black' || game.userPlayer === 'white' ? game.userPlayer : null,
-    ...(typeof game.difficulty === 'number' && { difficulty: game.difficulty }),
-    ...(game.aiDifficulties && { aiDifficulties: game.aiDifficulties }),
-    ...(rp && {
-      roomPlayers: {
-        blackJoined: Boolean(rp.blackJoined),
-        whiteJoined: Boolean(rp.whiteJoined),
-        blackClientId: rp.blackClientId ?? null,
-        whiteClientId: rp.whiteClientId ?? null,
-      },
-    }),
-    moveHistory: moves,
-    status: game.status === 'completed' || game.status === 'abandoned' ? game.status : 'in_progress',
-    winner: game.winner ?? null,
-    finalScore: game.finalScore
-      ? { black: Number(game.finalScore.black ?? 0), white: Number(game.finalScore.white ?? 0) }
-      : null,
-    createdAt: toIsoString(game.createdAt),
-    updatedAt: toIsoString(game.updatedAt),
-  };
-}
 
 export async function createOnlineRoom(hostColor: 'black' | 'white', clientId: string) {
   try {
@@ -69,6 +30,7 @@ export async function createOnlineRoom(hostColor: 'black' | 'white', clientId: s
     const validatedData = GameDBSchema.parse({
       gameMode: 'onlinePvP',
       userPlayer: null,
+      ownerClientId: validClientId,
       roomPlayers,
       moveHistory: [],
       status: 'in_progress',
@@ -106,15 +68,15 @@ export async function joinOnlineRoom(roomId: string, clientId: string): Promise<
     }
 
     if (existing.gameMode !== 'onlinePvP') {
-      return { success: true, game: serializeRoomGame(existing), assignedColor: existing.userPlayer ?? 'black' };
+      return { success: true, game: serializeGameDocument(existing), assignedColor: existing.userPlayer ?? 'black' };
     }
 
     const rp = existing.roomPlayers ?? { blackJoined: false, whiteJoined: false };
     if (rp.blackClientId === validClientId) {
-      return { success: true, game: serializeRoomGame(existing), assignedColor: 'black' };
+      return { success: true, game: serializeGameDocument(existing), assignedColor: 'black' };
     }
     if (rp.whiteClientId === validClientId) {
-      return { success: true, game: serializeRoomGame(existing), assignedColor: 'white' };
+      return { success: true, game: serializeGameDocument(existing), assignedColor: 'white' };
     }
 
     if (!rp.whiteJoined) {
@@ -130,7 +92,7 @@ export async function joinOnlineRoom(roomId: string, clientId: string): Promise<
       );
       if (claimWhite.modifiedCount > 0) {
         const updated = await gamesCollection.findOne({ _id: objectId });
-        if (updated) return { success: true, game: serializeRoomGame(updated), assignedColor: 'white' };
+        if (updated) return { success: true, game: serializeGameDocument(updated), assignedColor: 'white' };
       }
     }
 
@@ -147,14 +109,14 @@ export async function joinOnlineRoom(roomId: string, clientId: string): Promise<
       );
       if (claimBlack.modifiedCount > 0) {
         const updated = await gamesCollection.findOne({ _id: objectId });
-        if (updated) return { success: true, game: serializeRoomGame(updated), assignedColor: 'black' };
+        if (updated) return { success: true, game: serializeGameDocument(updated), assignedColor: 'black' };
       }
     }
 
     const latest = await gamesCollection.findOne({ _id: objectId });
     return {
       success: true,
-      game: serializeRoomGame(latest ?? existing),
+      game: serializeGameDocument(latest ?? existing),
       assignedColor: null,
     };
   } catch (error) {
@@ -176,7 +138,7 @@ export async function pollOnlineRoom(roomId: string): Promise<
     if (!game) {
       return { success: false, message: 'Room not found.' };
     }
-    return { success: true, game: serializeRoomGame(game) };
+    return { success: true, game: serializeGameDocument(game) };
   } catch (error) {
     console.error('Failed to poll room:', error);
     return { success: false, message: 'Could not sync room state.' };

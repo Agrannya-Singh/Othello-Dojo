@@ -3,7 +3,7 @@
 import { z } from 'zod';
 import { getCollection } from '@/lib/database';
 import type { Player } from '@/types/othello';
-import { ObjectId, type WithId } from 'mongodb';
+import { ObjectId } from 'mongodb';
 import {
   GameDBSchema,
   MoveHistoryItemSchema,
@@ -12,6 +12,7 @@ import {
   type MoveHistoryItem,
   type SerializedGameDocument,
 } from '@/lib/models';
+import { serializeGameDocument, toIsoString } from '@/lib/game-serializer';
 
 const MoveHistoryBatchSchema = z.array(MoveHistoryItemSchema).min(1);
 const UndoCountSchema = z.number().int().min(1);
@@ -20,71 +21,16 @@ const ConcludeGameSchema = z.object({
   finalScore: z.object({ black: z.number().int().min(0), white: z.number().int().min(0) }),
 });
 
-function toIsoString(value: unknown): string {
-  if (value instanceof Date) return value.toISOString();
-  if (typeof value === 'string' && value.trim()) return value;
-  return new Date().toISOString();
-}
-
-function normalizeMoveHistory(raw: unknown): MoveHistoryItem[] {
-  if (!Array.isArray(raw)) return [];
-  const normalized: MoveHistoryItem[] = [];
-  for (const item of raw) {
-    const parsed = MoveHistoryItemSchema.safeParse(item);
-    if (parsed.success) normalized.push(parsed.data);
-  }
-  return normalized;
-}
-
-function serializeGameDocument(game: WithId<GameDocument>): SerializedGameDocument {
-  return {
-    _id: game._id.toString(),
-    gameMode:
-      game.gameMode === 'onlinePvP'
-        ? 'onlinePvP'
-        : game.gameMode === 'aiVsAi'
-        ? 'aiVsAi'
-        : 'playerVsAi',
-    userPlayer: game.userPlayer === 'black' || game.userPlayer === 'white' ? game.userPlayer : null,
-    ...(typeof game.difficulty === 'number' && { difficulty: game.difficulty }),
-    ...(game.aiDifficulties && {
-      aiDifficulties: {
-        ai1: Number(game.aiDifficulties.ai1 ?? 1),
-        ai2: Number(game.aiDifficulties.ai2 ?? 1),
-      },
-    }),
-    ...(game.roomPlayers && {
-      roomPlayers: {
-        blackJoined: Boolean(game.roomPlayers.blackJoined),
-        whiteJoined: Boolean(game.roomPlayers.whiteJoined),
-        blackClientId: game.roomPlayers.blackClientId ?? null,
-        whiteClientId: game.roomPlayers.whiteClientId ?? null,
-      },
-    }),
-    moveHistory: normalizeMoveHistory(game.moveHistory),
-    status:
-      game.status === 'completed' || game.status === 'abandoned'
-        ? game.status
-        : 'in_progress',
-    winner: game.winner ?? null,
-    finalScore: game.finalScore
-      ? { black: Number(game.finalScore.black ?? 0), white: Number(game.finalScore.white ?? 0) }
-      : null,
-    createdAt: toIsoString(game.createdAt),
-    updatedAt: toIsoString(game.updatedAt),
-  };
-}
-
 async function queryGameSummaries(
   limit: number,
-  statusFilter?: GameDocument['status']
+  matchStage?: Record<string, unknown>
 ): Promise<{ success: true; games: GameSummary[] } | { success: false; message: string }> {
   const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
   try {
     const gamesCollection = await getCollection<GameDocument>('games');
     const pipeline: Array<Record<string, unknown>> = [];
-    if (statusFilter) {
-      pipeline.push({ $match: { status: statusFilter } });
+    if (matchStage && Object.keys(matchStage).length > 0) {
+      pipeline.push({ $match: matchStage });
     }
     pipeline.push(
       { $sort: { updatedAt: -1 } },
@@ -129,7 +75,10 @@ async function queryGameSummaries(
 }
 
 export async function createGame(
-  gameSettings: Pick<GameDocument, 'gameMode' | 'userPlayer' | 'difficulty' | 'aiDifficulties'>
+  gameSettings: Pick<
+    GameDocument,
+    'gameMode' | 'userPlayer' | 'ownerClientId' | 'difficulty' | 'aiDifficulties'
+  >
 ) {
   try {
     const gamesCollection = await getCollection<GameDocument>('games');
@@ -169,7 +118,47 @@ export async function listRecentGames(limit = 15) {
 }
 
 export async function listActiveGames(limit = 15) {
-  return queryGameSummaries(limit, 'in_progress');
+  return queryGameSummaries(limit, { status: 'in_progress' });
+}
+
+/**
+ * Returns only games belonging to this browser (via clientId ownership, online seat,
+ * or cached browser Match IDs) so users never see unrelated global sessions.
+ */
+export async function listBrowserGames(
+  clientId: string,
+  cachedGameIds: string[],
+  filter: 'active' | 'all' = 'active',
+  limit = 15
+) {
+  const trimmedClientId = clientId.trim();
+  const validObjectIds = cachedGameIds
+    .filter((id) => ObjectId.isValid(id))
+    .slice(0, 30)
+    .map((id) => new ObjectId(id));
+
+  if (!trimmedClientId && validObjectIds.length === 0) {
+    return { success: true as const, games: [] as GameSummary[] };
+  }
+
+  const ownershipClauses: Array<Record<string, unknown>> = [];
+  if (trimmedClientId) {
+    ownershipClauses.push(
+      { ownerClientId: trimmedClientId },
+      { 'roomPlayers.blackClientId': trimmedClientId },
+      { 'roomPlayers.whiteClientId': trimmedClientId }
+    );
+  }
+  if (validObjectIds.length > 0) {
+    ownershipClauses.push({ _id: { $in: validObjectIds } });
+  }
+
+  const matchStage: Record<string, unknown> = { $or: ownershipClauses };
+  if (filter === 'active') {
+    matchStage.status = 'in_progress';
+  }
+
+  return queryGameSummaries(limit, matchStage);
 }
 
 export async function addMovesToGame(gameId: string, moves: MoveHistoryItem[]) {
