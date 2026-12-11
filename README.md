@@ -1,111 +1,166 @@
-# OthelloAI Dojo
-This project is being maintained by  IEEE Information Theory Society . VIT Vellore Chapter.
-Welcome to the OthelloAI Dojo! This is a modern, interactive web application built with Next.js that allows users to play the classic game of Othello (also known as Reversi) against an AI opponent. The application serves as a demonstration of how modern AI and web technologies can be combined to create engaging, intelligent experiences. Users can not only play the game but also learn from the AI by requesting move suggestions and visualizing its decision-making process.
+# Othello Dojo
 
-## Features
+A full-stack Next.js Othello (Reversi) arena combining client-side **ONNX neural inference**, **Minimax alpha-beta search**, **Gemini tactical analysis**, **online 2-player rooms**, and **crash-proof browser-to-MongoDB session recovery** with least-privilege access scoping.
 
-- **Interactive Othello Board**: A fully functional 8x8 Othello game board.
-- **AI Opponent**: Play against an AI whose difficulty can be adjusted (Easy, Medium, Hard).
-- **Valid Move Highlighting**: The UI shows all possible valid moves for the current player.
-- **AI Move Suggestion**: Leveraging a generative AI model (Google Gemini), players can ask for a suggested move and receive a strategic rationale.
-- **AI Decision Visualization**: Get a natural language explanation of the AI's thought process for its moves.
-- **Simulated Training Progress**: A win-rate chart visualizes the AI's (simulated) learning progress over a series of games.
-- **Detailed Guides**: Includes separate pages explaining how to use the app, how to interpret the win-rate chart, and a general "About" page.
-- **Responsive Design**: A clean, modern, and responsive user interface suitable for all screen sizes.
+---
 
-## Technology Stack
+## Architecture Overview
 
+```mermaid
+flowchart LR
+  UI["Next.js App Router UI<br/>(MatchBanner, Board, Modals)"]
+  Cache["Browser Cache<br/>(localStorage + sessionStorage)"]
+  ONNX["ONNX Runtime Web (WASM)<br/>ResNet-8 CNN V3"]
+  Minimax["Alpha-Beta Engine<br/>(Levels 1–5)"]
+  Actions["Next.js Server Actions<br/>(gameActions / roomActions)"]
+  Mongo[("MongoDB Atlas<br/>games collection + Indexes")]
+  Gemini["@google/genai<br/>(Structured JSON Coaching)"]
 
-- **Framework**: [Next.js](https://nextjs.org/) (using the App Router)
-- **Language**: [TypeScript](https://www.typescriptlang.org/)
-- **Styling**: [Tailwind CSS](https://tailwindcss.com/)
-- **UI Components**: [ShadCN UI](https://ui.shadcn.com/)
-- **Generative AI**: [Google Gemini](https://ai.google/gemini) via [Genkit](https://genkit.dev), Google's open-source generative AI framework.
-- **Icons**: [Lucide React](https://lucide.dev/guide/packages/lucide-react)
-- **State Management**: React Hooks (`useState`, `useEffect`, `useCallback`)
+  UI <--> Cache
+  UI --> ONNX
+  UI --> Minimax
+  UI <--> Actions
+  Actions <--> Mongo
+  Actions <--> Gemini
+```
 
-## How It Works
+---
 
-<img width="1152" height="629" alt="image" src="https://raw.githubusercontent.com/Agrannya-Singh/Othello-Dojo/refs/heads/Main/diagram-export-7-30-2025-5_11_35-PM.png">
+## Key Engineering Highlights
 
-### Core Game Logic (`src/lib/othello.ts`)
+### 1. Crash-Proof Session Recovery & FIFO Sync
+Accidental tab closes, refreshes, or mid-flight network interruptions never drop an active match.
 
-The fundamental rules of Othello are implemented in pure TypeScript. This includes functions for:
-- Creating the initial board state.
-- Identifying all valid moves for a given player.
-- Applying a move to the board and flipping the opponent's pieces.
-- Calculating the score.
+- **Dual-Storage Browser Cache (`src/lib/session-cache.ts`):** Every active match writes its `gameId`, mode, difficulties, and `moveHistory` (plus a persistent `othello_dojo_client_id_v1` identity and recent `othello_dojo_my_games_v1` IDs) redundantly to both `localStorage` and `sessionStorage`, surviving tab closures or blocked storage backends.
+- **Startup Cache-First Reconciliation (`src/hooks/use-session-recovery.ts`):** On page load, `useSessionRecovery` supports two paths:
+  1. `/?gameId=<id>` URL deep-links (automatically joining an `onlinePvP` room or loading a solo match).
+  2. Automatic recovery of an `in_progress` cached session. Using `reconcileCachedWithDb(cached, dbGame)`:
+     - If MongoDB already marked the match `completed` or `abandoned`, stale cache is cleared automatically.
+     - If browser cache holds trailing unsaved moves ahead of MongoDB (`isPrefixOf(dbMoves, cachedMoves)`), those delta moves are replayed locally and re-synced to MongoDB.
+     - If no `gameId` existed yet (tab closed right at game start), a new MongoDB document is minted with all cached moves attached.
+- **Ordered Persistence Queue (`src/hooks/use-othello-persistence.ts`):** All MongoDB writes (`createGame`, `addMovesToGame`, `undoMovesInGame`, `concludeGame`, `abandonGame`) execute strictly sequentially over a Promise chain (`enqueueDbOp`) guarded by a monotonic `gameSessionRef` token to prevent out-of-order race conditions on fast moves or resets.
+- **Indexed Active Match Queries (`src/lib/game-indexes.ts`):** MongoDB queries run against automatic single-init indexes: a partial index `idx_active_games_updated_at` (`{ updatedAt: -1 }` filtered on `status: 'in_progress'`) and compound indexes on `(status, updatedAt)` and `(ownerClientId, status, updatedAt)`.
 
-### AI Opponent (`src/lib/minimax.ts`)
+```mermaid
+sequenceDiagram
+  participant Tab as Browser Tab
+  participant Cache as localStorage / sessionStorage
+  participant DB as MongoDB (games)
 
-The AI that plays against the user is powered by the **Minimax algorithm**, a classic decision-making algorithm used in two-player, zero-sum games.
-- **Alpha-Beta Pruning** is implemented to optimize the search tree, allowing the AI to "look ahead" more efficiently.
-- The **difficulty setting** in the UI corresponds to the `depth` of the Minimax search. A higher depth means the AI considers more future moves, resulting in more challenging gameplay.
+  Tab->>Cache: Every move persisted immediately + queued in FIFO DB chain
+  Note over Tab: Tab closes mid-save (move N still in flight)
+  Tab->>Cache: Re-open page -> reads in_progress cache
+  Tab->>DB: getGameById(gameId)
+  DB-->>Tab: status: in_progress (moves 1..N-1)
+  Tab->>Tab: reconcileCachedWithDb() finds missing move N
+  Tab->>DB: addMovesToGame([move N])
+  Tab->>Tab: Reconstruct full board via replay
+```
 
-### Generative AI Features (`src/ai/flows/`)
+### 2. Peer-to-Peer Style Online Rooms (`onlinePvP`)
+Two players (plus spectators) can play live across browsers using a shareable 24-character Room/Match ID (`/?gameId=<roomId>`) in the top `MatchBanner` (`src/components/match-banner.tsx`).
 
-The application uses **Genkit** to integrate with Google's Gemini models for its more advanced AI features. These are defined as "flows" that can be called from the frontend.
+- **Serverless-Safe Room State (`src/app/actions/roomActions.ts`):** Instead of brittle WebRTC NAT traversal or stateful WebSocket servers (which drop on Vercel serverless functions), room membership, seat locks, turn order, and optimistic concurrency live atomically in MongoDB.
+- **Atomic Seat Assignment & Reconnect Recovery:**
+  - Host selects `black` or `white`; `createOnlineRoom` records `blackClientId` / `whiteClientId`.
+  - When a second browser calls `joinOnlineRoom(roomId, clientId)`, an atomic `updateOne({ 'roomPlayers.whiteJoined': { $ne: true } })` claims the open seat.
+  - Reconnecting with the same `clientId` restores the player's original seat; a 3rd+ client enters cleanly as a read-only **Spectator**.
+- **Move Concurrency & Live Sync (`src/hooks/use-online-room.ts`):** `submitOnlineMove` guards against double-moves or race conditions via `{ _id, moveHistory: { $size: expectedMoveCount } }` and verifies the caller's `clientId` matches the active turn color. Clients poll `pollOnlineRoom` every `1200ms` (with single-flight request locking) to apply opponent moves cleanly.
 
-- **`suggest-good-moves.ts`**: When a user requests a move suggestion, this flow sends the current board state and player to the Gemini model. The prompt instructs the AI to act as an Othello expert and return a strategically sound move along with its rationale. The flow is configured to return structured data (the move and the rationale string).
-- **`real-time-decision-visualization.ts`**: This flow takes the board state and a list of possible moves (with scores) and asks the Gemini model to provide a human-readable explanation of why the best move is strategically advantageous.
+### 3. Least-Privilege Access & Data Scoping
+Browser clients never trust-leak private identifiers or other users' private solo matches:
 
-### Frontend Components (`src/components/`)
+- **Token Stripping (`src/lib/game-serializer.ts`):** `serializeGameDocument` omits `ownerClientId`, `roomPlayers.blackClientId`, and `roomPlayers.whiteClientId` before returning game payloads to clients, exposing only public `blackJoined` / `whiteJoined` flags.
+- **Scoped Queries & Mutations (`src/app/actions/gameActions.ts`):** `listBrowserGames` requires a non-empty `clientId` and returns only matches owned by (`ownerClientId === clientId`) or joined by (`roomPlayers.blackClientId` / `whiteClientId`) that browser (legacy unowned docs require explicit presence in `cachedGameIds`). `undoMovesInGame` and `abandonGame` validate caller authorization before mutating state.
 
-The UI is built with React components, many of which are styled using ShadCN UI. Key components include:
-- **`othello-board.tsx`**: Renders the game board, pieces, and highlights for valid/suggested moves.
-- **`game-info-panel.tsx`**: Displays the game state, score, and controls for starting a new game and setting difficulty.
-- **`ai-panel.tsx`**: Contains the buttons for interacting with the generative AI features (suggestions, visualization).
-- **`win-rate-chart.tsx`**: A chart component (using Recharts) that displays the simulated training data.
+### 4. Neural Model Deployment & Hybrid AI
+`Othello-Dojo` supports three complementary AI systems:
 
-- Updates in V2.0
+| Mode / Level | Engine | Execution | Implementation |
+| :--- | :--- | :--- | :--- |
+| **Levels 1–5** | Minimax + Alpha-Beta Pruning | Client-side TypeScript | `src/lib/minimax.ts` |
+| **Level 6 (Trained CNN)** | PyTorch ResNet-8 CNN V3 (`othello_model_final.onnx`) | Browser WASM via `onnxruntime-web` | `src/lib/cnn-model.ts` |
+| **AI Coach / Review** | Google Gemini (`gemini-flash-latest` fallback chain) | Server Actions (`@google/genai`) | `src/ai/gemini.ts`, `src/ai/flows/` |
 
-- <img width="1152" height="629" alt="image" src="https://github.com/user-attachments/assets/9b731747-9a65-4a84-acc5-eda4f7da0f0f" />
-<img width="1656" height="887" alt="image" src="https://github.com/user-attachments/assets/67bfd626-faef-483b-b845-20fe19757a67" />
+- **Zero-Backend ML Inference:** `public/models/othello_model_final.onnx` is preloaded asynchronously in the browser via `onnxruntime-web` (`wasm` execution provider with CDN WASM assets from `jsdelivr`), encoding `[1, 2, 8, 8]` tensors (Channel 0 = current player, Channel 1 = opponent), masking illegal moves out of the 64 policy logits, and reporting win probability from the `value` head.
+- **Resilient Gemini Coaching:** `generateStructuredJson` (`src/ai/gemini.ts`) accepts any standard key name (`GEMINI_API_KEY`, `GOOGLE_AI_API_KEY`, `GOOGLE_GENAI_API_KEY`, `GOOGLE_API_KEY`), requests schema-enforced JSON, and falls back to tactical heuristics if offline or unconfigured.
 
+---
 
+## Project Structure
 
+```text
+src/
+├── app/
+│   ├── page.tsx                  # Orchestrates hooks, board, banner, and dialogs
+│   └── actions/
+│       ├── gameActions.ts        # Scoped CRUD, atomic move appends, undo, abandon
+│       └── roomActions.ts        # Online PvP room creation, seat joins, polling
+├── ai/
+│   ├── gemini.ts                 # @google/genai client & structured JSON helper
+│   └── flows/                    # Move explanation & post-game analysis actions
+├── components/
+│   ├── match-banner.tsx          # Match ID badge, share link, and Load/Join bar
+│   ├── othello-board.tsx         # Interactive 8x8 board with legal move hints
+│   └── saved-games-dialog.tsx    # Scoped active/history game browser
+├── hooks/
+│   ├── use-othello-game.ts       # Core local state & move/undo handlers
+│   ├── use-othello-persistence.ts# FIFO DB write queue & browser cache sync
+│   ├── use-session-recovery.ts   # Startup URL & cache-to-MongoDB reconciliation
+│   ├── use-online-room.ts        # 1.2s polling loop for onlinePvP matches
+│   └── use-othello-ai.ts         # ONNX CNN V3, Minimax, and Gemini coach wiring
+└── lib/
+    ├── othello.ts                # Pure 8x8 Othello rules & disc flipping
+    ├── game-history.ts           # Deterministic replay & skip-aware undo logic
+    ├── minimax.ts                # Alpha-beta search heuristic engine
+    ├── cnn-model.ts              # ONNX Runtime Web loader & [1,2,8,8] inference
+    ├── session-cache.ts          # localStorage/sessionStorage + cache reconciler
+    ├── database.ts               # Pooled MongoDB client & auto-reconnect wrapper
+    ├── game-indexes.ts           # Partial & compound MongoDB index bootstrap
+    └── game-serializer.ts        # Safe serialization (strips private client IDs)
+tests/                            # Offline Jiti + in-memory MongoDB test suite
+```
 
+---
 
 ## Getting Started
 
-To run this project locally, you'll need to have Node.js and npm installed.
+### Prerequisites
+- Node.js 18+
+- MongoDB Atlas URI (or local MongoDB instance)
+- Optional: Gemini API key from [Google AI Studio](https://aistudio.google.com/)
 
-1.  **Clone the Repository**:
-    ```bash
-    git clone https://github.com/Agrannya-Singh/Othello-Dojo
-    cd othello-ai-dojo
-    ```
+### Setup & Local Development
 
-2.  **Install Dependencies**:
-    Use npm to install all the required packages.
-    ```bash
-    npm install
-    ```
+1. **Install dependencies:**
+   ```bash
+   npm install
+   ```
 
-3.  **Set Up Environment Variables**:
-    Create a new file named `.env` in the root of the project. This file is needed for the generative AI features. If you don't intend to use the AI  visualization, you can leave this blank.
-    V2 Update: We no longer need GenAI for move suggestion , this is handled by the minimax algorithmn now.
-    ```
-    GEMINI_API_KEY=YOUR_API_KEY_HERE
-    ```
-    You can get a Gemini API key from [Google AI Studio](https://makersuite.google.com/app/apikey).
+2. **Configure `.env.local`:**
+   ```env
+   MONGODB_URI=mongodb+srv://<user>:<password>@<cluster>.mongodb.net/othello_dojo?retryWrites=true&w=majority
+   MONGODB_DB_NAME=othello_dojo
 
-4.  **Run the Development Server**:
-    ```bash
-    npm run dev
-    ```
-    The application will be available at `http://localhost:9002`.
+   # Used by AI tactical visualization & post-game review
+   GEMINI_API_KEY=your_gemini_api_key
+   ```
 
-## Contributing & Bug Reports
+3. **Run development server (`http://localhost:9002`):**
+   ```bash
+   npm run dev
+   ```
 
-We welcome contributions and feedback! If you'd like to contribute, report a bug, or request a new feature, please do so via the project's official repository.
+### Verification Commands
 
-- **Bug Reports**: If you find a bug, please open an issue and provide as much detail as possible, including steps to reproduce the issue, your browser/OS, and screenshots if applicable.
-- **Feature Requests**: Have a great idea for a new feature? Open an issue to describe your proposal. We'd love to hear it.
-- **Pull Requests**: Pull requests are welcome. For major changes, please open an issue first to discuss what you would like to change.
+```bash
+npm test       # Runs unit, DB durability, room sync, and least-privilege tests (in-memory Mongo mock)
+npm run typecheck
+npm run build
+```
 
-## Contact
+---
 
-For any questions or inquiries, please reach out to the development team through the project's repository or via email at `singh.agrannya@gmail.com`.
-Khanak Verma - 24BIT0531
-Tanishi Raj -24BIT0517
+## Vercel Deployment Notes
+- Set `MONGODB_URI`, `MONGODB_DB_NAME` (defaults to DB path in URI or `othello_dojo` if omitted), and `GEMINI_API_KEY` (or `GOOGLE_AI_API_KEY`) in **Vercel Project Settings → Environment Variables**.
+- `public/models/othello_model_final.onnx` is served statically from Vercel Edge; ONNX Runtime WASM binaries load on demand client-side without inflating serverless function bundle sizes.
