@@ -19,6 +19,15 @@ import {
   reconstructGameFromMoveHistory,
   type HistoryEntry,
 } from '@/lib/game-history';
+import {
+  clearCachedGameSession,
+  readCachedGameSession,
+  reconcileCachedWithDb,
+  toPersistedMoveHistory,
+  updateCachedGameId,
+  writeCachedGameSession,
+} from '@/lib/session-cache';
+import type { MoveHistoryItem, SerializedGameDocument } from '@/lib/models';
 import OthelloBoard from '@/components/othello-board';
 import GameInfoPanel from '@/components/game-info-panel';
 import AiPanel from '@/components/ai-panel';
@@ -74,6 +83,7 @@ export default function Home() {
   const gameSessionRef = useRef(0);
   const boardGenerationRef = useRef(0);
   const concludedGameIdRef = useRef<string | null>(null);
+  const historyRef = useRef<HistoryEntry[]>(history);
 
   // Difficulty State
   const [difficulty, setDifficulty] = useState(1);
@@ -120,51 +130,33 @@ export default function Home() {
   }, []);
 
   /**
-   * Loads and reconstructs a saved game session from MongoDB via `getGameById`.
+   * Restores React board, history, and game metadata from a MongoDB or cached move sequence.
    */
-  const handleLoadGameById = useCallback(async (targetGameId: string) => {
-    const trimmedId = targetGameId.trim();
-    if (!trimmedId) return;
+  const applyRestoredSession = useCallback(
+    (params: {
+      restoredGameId: string | null;
+      gameMode: 'playerVsAi' | 'aiVsAi';
+      userPlayer: Player | null;
+      difficulty?: number;
+      aiDifficulties?: { ai1: number; ai2: number };
+      moveHistory: MoveHistoryItem[];
+      status: 'in_progress' | 'completed' | 'abandoned';
+    }) => {
+      const reconstructed = reconstructGameFromMoveHistory(params.moveHistory, params.status);
 
-    setLoadingSavedGame(true);
-    try {
-      const result = await getGameById(trimmedId);
-      if (!result.success) {
-        toast({
-          title: "Could Not Load Game",
-          description: result.message,
-          variant: "destructive",
-        });
-        return;
+      activeGameIdRef.current = params.restoredGameId;
+      concludedGameIdRef.current = params.status === 'completed' ? params.restoredGameId : null;
+      historyRef.current = reconstructed.history;
+
+      setGameId(params.restoredGameId);
+      setGameMode(params.gameMode);
+      setUserPlayer(params.userPlayer);
+      if (typeof params.difficulty === 'number') {
+        setDifficulty(params.difficulty);
       }
-
-      const loaded = result.game;
-      const previousGameId = activeGameIdRef.current;
-      const shouldAbandonPrevious =
-        gameState === 'playing' && previousGameId && previousGameId !== loaded._id;
-
-      gameSessionRef.current += 1;
-      boardGenerationRef.current += 1;
-      activeGameIdRef.current = loaded._id;
-      concludedGameIdRef.current = loaded.status === 'completed' ? loaded._id : null;
-
-      if (shouldAbandonPrevious && previousGameId) {
-        enqueueDbOp(async () => {
-          await abandonGame(previousGameId);
-        });
-      }
-
-      const reconstructed = reconstructGameFromMoveHistory(loaded.moveHistory, loaded.status);
-
-      setGameId(loaded._id);
-      setGameMode(loaded.gameMode);
-      setUserPlayer(loaded.userPlayer ?? null);
-      if (typeof loaded.difficulty === 'number') {
-        setDifficulty(loaded.difficulty);
-      }
-      if (loaded.aiDifficulties) {
-        setAi1Difficulty(loaded.aiDifficulties.ai1);
-        setAi2Difficulty(loaded.aiDifficulties.ai2);
+      if (params.aiDifficulties) {
+        setAi1Difficulty(params.aiDifficulties.ai1);
+        setAi2Difficulty(params.aiDifficulties.ai2);
       }
 
       setBoard(reconstructed.board);
@@ -185,6 +177,68 @@ export default function Home() {
       setFlippingPieces([]);
       setIsSavedGamesOpen(false);
 
+      if (reconstructed.isGameOver) {
+        clearCachedGameSession();
+      } else {
+        writeCachedGameSession({
+          gameId: params.restoredGameId,
+          gameMode: params.gameMode,
+          userPlayer: params.userPlayer,
+          difficulty: typeof params.difficulty === 'number' ? params.difficulty : difficulty,
+          ai1Difficulty: params.aiDifficulties?.ai1 ?? ai1Difficulty,
+          ai2Difficulty: params.aiDifficulties?.ai2 ?? ai2Difficulty,
+          moveHistory: params.moveHistory,
+        });
+      }
+
+      return reconstructed;
+    },
+    [ai1Difficulty, ai2Difficulty, difficulty]
+  );
+
+  /**
+   * Loads and reconstructs a saved game session from MongoDB via `getGameById`.
+   */
+  const handleLoadGameById = useCallback(async (targetGameId: string) => {
+    const trimmedId = targetGameId.trim();
+    if (!trimmedId) return;
+
+    setLoadingSavedGame(true);
+    try {
+      const result = await getGameById(trimmedId);
+      if (!result.success) {
+        toast({
+          title: "Could Not Load Game",
+          description: result.message,
+          variant: "destructive",
+        });
+        return;
+      }
+
+      const loaded: SerializedGameDocument = result.game;
+      const previousGameId = activeGameIdRef.current;
+      const shouldAbandonPrevious =
+        gameState === 'playing' && previousGameId && previousGameId !== loaded._id;
+
+      gameSessionRef.current += 1;
+      boardGenerationRef.current += 1;
+
+      if (shouldAbandonPrevious && previousGameId) {
+        enqueueDbOp(async () => {
+          await abandonGame(previousGameId);
+        });
+      }
+
+      const reconstructed = applyRestoredSession({
+        restoredGameId: loaded._id,
+        gameMode: loaded.gameMode,
+        userPlayer: loaded.userPlayer ?? null,
+        difficulty: loaded.difficulty,
+        aiDifficulties: loaded.aiDifficulties,
+        moveHistory: loaded.moveHistory,
+        status: loaded.status,
+      });
+
       toast({
         title: reconstructed.isGameOver ? "Completed Game Loaded" : "Game Resumed",
         description: `Loaded ${loaded.moveHistory.length} moves from MongoDB.`,
@@ -192,16 +246,168 @@ export default function Home() {
     } finally {
       setLoadingSavedGame(false);
     }
-  }, [enqueueDbOp, gameState, toast]);
+  }, [applyRestoredSession, enqueueDbOp, gameState, toast]);
 
-  // Support deep-linking directly to a saved game via `/?gameId=<objectId>`
+  // Recover either an explicit `/?gameId=` link or a hanging in-progress browser session married to MongoDB
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
     const initialGameId = params.get('gameId');
     if (initialGameId) {
       handleLoadGameById(initialGameId);
+      return;
     }
+
+    const cached = readCachedGameSession();
+    if (!cached || cached.status !== 'in_progress') {
+      return;
+    }
+
+    const mountSessionToken = gameSessionRef.current;
+
+    const recoverHangingGame = async () => {
+      if (cached.gameId) {
+        const dbResult = await getGameById(cached.gameId);
+        if (gameSessionRef.current !== mountSessionToken) {
+          return;
+        }
+
+        if (dbResult.success) {
+          const plan = reconcileCachedWithDb(cached, dbResult.game);
+          if (plan.action === 'clear') {
+            clearCachedGameSession();
+            return;
+          }
+
+          gameSessionRef.current += 1;
+          boardGenerationRef.current += 1;
+          const activeToken = gameSessionRef.current;
+
+          const reconstructed = applyRestoredSession({
+            restoredGameId: plan.game._id,
+            gameMode: plan.game.gameMode,
+            userPlayer: plan.game.userPlayer ?? null,
+            difficulty: plan.game.difficulty,
+            aiDifficulties: plan.game.aiDifficulties,
+            moveHistory: plan.moveHistory,
+            status: plan.game.status,
+          });
+
+          if (plan.missingMovesToSync.length > 0 || reconstructed.isGameOver) {
+            enqueueDbOp(async () => {
+              if (gameSessionRef.current !== activeToken) return;
+              if (plan.missingMovesToSync.length > 0) {
+                await addMovesToGame(plan.game._id, plan.missingMovesToSync);
+              }
+              if (reconstructed.isGameOver && concludedGameIdRef.current !== plan.game._id) {
+                concludedGameIdRef.current = plan.game._id;
+                const winner: Player | 'draw' =
+                  reconstructed.score.black > reconstructed.score.white
+                    ? 'black'
+                    : reconstructed.score.white > reconstructed.score.black
+                    ? 'white'
+                    : 'draw';
+                await concludeGame(plan.game._id, { winner, finalScore: reconstructed.score });
+              }
+            });
+          }
+
+          toast({
+            title: "Resumed Previous Game",
+            description:
+              plan.missingMovesToSync.length > 0
+                ? `Recovered ${plan.missingMovesToSync.length} unsaved move(s) and synced with MongoDB.`
+                : `Restored your in-progress match (${plan.moveHistory.length} moves) from MongoDB.`,
+          });
+          return;
+        }
+
+        if (
+          dbResult.message === 'Game not found.' ||
+          dbResult.message === 'Invalid game ID.'
+        ) {
+          clearCachedGameSession();
+          return;
+        }
+
+        // Transient DB connectivity issue: resume from browser cache without dropping the game
+        gameSessionRef.current += 1;
+        boardGenerationRef.current += 1;
+        applyRestoredSession({
+          restoredGameId: cached.gameId,
+          gameMode: cached.gameMode,
+          userPlayer: cached.userPlayer,
+          difficulty: cached.difficulty,
+          aiDifficulties: { ai1: cached.ai1Difficulty, ai2: cached.ai2Difficulty },
+          moveHistory: cached.moveHistory,
+          status: 'in_progress',
+        });
+        toast({
+          title: "Resumed Cached Game",
+          description: "Restored your in-progress game from browser cache.",
+        });
+        return;
+      }
+
+      // Hanging game had not yet received a MongoDB ID before tab closed: restore and persist to MongoDB
+      gameSessionRef.current += 1;
+      boardGenerationRef.current += 1;
+      const activeToken = gameSessionRef.current;
+
+      const reconstructed = applyRestoredSession({
+        restoredGameId: null,
+        gameMode: cached.gameMode,
+        userPlayer: cached.userPlayer,
+        difficulty: cached.difficulty,
+        aiDifficulties: { ai1: cached.ai1Difficulty, ai2: cached.ai2Difficulty },
+        moveHistory: cached.moveHistory,
+        status: 'in_progress',
+      });
+
+      enqueueDbOp(async () => {
+        const created = await createGame({
+          gameMode: cached.gameMode,
+          userPlayer: cached.userPlayer,
+          ...(cached.gameMode === 'playerVsAi' && { difficulty: cached.difficulty }),
+          ...(cached.gameMode === 'aiVsAi' && {
+            aiDifficulties: { ai1: cached.ai1Difficulty, ai2: cached.ai2Difficulty },
+          }),
+        });
+        if (!created.success || !created.gameId) return;
+        if (gameSessionRef.current !== activeToken) {
+          await abandonGame(created.gameId);
+          return;
+        }
+
+        activeGameIdRef.current = created.gameId;
+        setGameId(created.gameId);
+        if (!reconstructed.isGameOver) {
+          updateCachedGameId(created.gameId);
+        }
+
+        if (cached.moveHistory.length > 0) {
+          await addMovesToGame(created.gameId, cached.moveHistory);
+        }
+        if (reconstructed.isGameOver && concludedGameIdRef.current !== created.gameId) {
+          concludedGameIdRef.current = created.gameId;
+          const winner: Player | 'draw' =
+            reconstructed.score.black > reconstructed.score.white
+              ? 'black'
+              : reconstructed.score.white > reconstructed.score.black
+              ? 'white'
+              : 'draw';
+          await concludeGame(created.gameId, { winner, finalScore: reconstructed.score });
+        }
+      });
+
+      toast({
+        title: "Resumed Previous Game",
+        description: "Restored your in-progress match and linked it to MongoDB.",
+      });
+    };
+
+    recoverHangingGame();
+    // Run once on initial mount
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -224,7 +430,9 @@ export default function Home() {
     }
 
     boardGenerationRef.current += 1;
-    setHistory(prev => [...prev, ...outcome.newEntries]);
+    const nextHistory = [...historyRef.current, ...outcome.newEntries];
+    historyRef.current = nextHistory;
+    setHistory(nextHistory);
     setBoard(outcome.newBoard);
     setLastMove(move);
     setScore(finalScore);
@@ -234,8 +442,18 @@ export default function Home() {
     if (outcome.isGameOver) {
       setValidMoves([]);
       setGameState('gameOver');
+      clearCachedGameSession();
     } else {
       setValidMoves(getValidMoves(outcome.newBoard, outcome.nextPlayer));
+      writeCachedGameSession({
+        gameId: activeGameIdRef.current,
+        gameMode,
+        userPlayer,
+        difficulty,
+        ai1Difficulty,
+        ai2Difficulty,
+        moveHistory: toPersistedMoveHistory(nextHistory),
+      });
       if (outcome.skippedPlayer) {
         toast({
           title: "Turn Skipped",
@@ -282,7 +500,7 @@ export default function Home() {
         }
       }
     });
-  }, [board, currentPlayer, enqueueDbOp, toast]);
+  }, [ai1Difficulty, ai2Difficulty, board, currentPlayer, difficulty, enqueueDbOp, gameMode, toast, userPlayer]);
 
   /**
    * Handles user clicks on the Othello board cells, validating and executing the move.
@@ -311,6 +529,8 @@ export default function Home() {
 
     const initialHistory = createInitialHistory();
     const initialBoard = initialHistory[0].board;
+    historyRef.current = initialHistory;
+    clearCachedGameSession();
     setBoard(initialBoard);
     setCurrentPlayer('black');
     setScore(getScore(initialBoard));
@@ -350,6 +570,7 @@ export default function Home() {
 
     const initialHistory = createInitialHistory();
     const initialBoard = initialHistory[0].board;
+    historyRef.current = initialHistory;
     setBoard(initialBoard);
     setCurrentPlayer('black');
     setScore(getScore(initialBoard));
@@ -365,6 +586,16 @@ export default function Home() {
     setUserPlayer(player);
     setGameMode(mode);
     setGameId(null);
+
+    writeCachedGameSession({
+      gameId: null,
+      gameMode: mode,
+      userPlayer: player,
+      difficulty,
+      ai1Difficulty,
+      ai2Difficulty,
+      moveHistory: [],
+    });
 
     // Prepare settings for the new game document.
     const gameSettings = {
@@ -388,6 +619,7 @@ export default function Home() {
         }
         activeGameIdRef.current = result.gameId;
         setGameId(result.gameId);
+        updateCachedGameId(result.gameId);
         toast({ title: "New Game Started", description: "Game session is being saved." });
       } else if (gameSessionRef.current === sessionToken) {
         toast({ title: "Database Error", description: "Could not create a new game record.", variant: "destructive" });
@@ -513,6 +745,7 @@ export default function Home() {
     }
 
     boardGenerationRef.current += 1;
+    historyRef.current = newHistory;
     setBoard(lastState.board);
     setCurrentPlayer(lastState.nextPlayer);
     setLastMove(getLatestBoardMove(newHistory));
@@ -521,6 +754,16 @@ export default function Home() {
     setValidMoves(getValidMoves(lastState.board, lastState.nextPlayer));
     setSuggestion(null);
     setVisualization(null);
+
+    writeCachedGameSession({
+      gameId: activeGameIdRef.current,
+      gameMode,
+      userPlayer,
+      difficulty,
+      ai1Difficulty,
+      ai2Difficulty,
+      moveHistory: toPersistedMoveHistory(newHistory),
+    });
 
     if (newHistory.length === 1) {
       toast({ title: "Game Reset", description: `Undid all ${calculatedMovesToUndo} moves. Game reset to initial state.` });
