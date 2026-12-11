@@ -152,8 +152,10 @@ export function reconstructGameFromMoveHistory(
   const history = createInitialHistory();
   let board = history[0].board;
   let nextPlayer: Player = 'black';
+  const safeMoves = Array.isArray(moveHistory) ? moveHistory : [];
 
-  for (const item of moveHistory) {
+  for (const item of safeMoves) {
+    if (!item || (item.player !== 'black' && item.player !== 'white')) continue;
     if (item.move === null) {
       nextPlayer = getOpponent(item.player);
       history.push({
@@ -162,7 +164,10 @@ export function reconstructGameFromMoveHistory(
         move: null,
         nextPlayer,
       });
-    } else {
+    } else if (
+      typeof item.move.row === 'number' &&
+      typeof item.move.col === 'number'
+    ) {
       board = applyMove(board, item.player, item.move.row, item.move.col);
       nextPlayer = getOpponent(item.player);
       history.push({

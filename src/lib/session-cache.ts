@@ -54,10 +54,20 @@ function isValidMoveItem(item: unknown): item is MoveHistoryItem {
   );
 }
 
+function readStorageValue(storage: Storage | undefined): string | null {
+  if (!storage) return null;
+  try {
+    return storage.getItem(STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
 export function readCachedGameSession(): CachedGameSession | null {
   if (typeof window === 'undefined') return null;
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw =
+      readStorageValue(window.localStorage) ?? readStorageValue(window.sessionStorage);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Record<string, unknown>;
 
@@ -91,15 +101,18 @@ export function readCachedGameSession(): CachedGameSession | null {
 
 export function writeCachedGameSession(session: Omit<CachedGameSession, 'status' | 'updatedAt'>): void {
   if (typeof window === 'undefined') return;
-  try {
-    const payload: CachedGameSession = {
-      ...session,
-      status: 'in_progress',
-      updatedAt: Date.now(),
-    };
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
-  } catch {
-    // Ignore storage quota or private-mode access errors
+  const serialized = JSON.stringify({
+    ...session,
+    status: 'in_progress',
+    updatedAt: Date.now(),
+  } satisfies CachedGameSession);
+
+  for (const storage of [window.localStorage, window.sessionStorage]) {
+    try {
+      storage.setItem(STORAGE_KEY, serialized);
+    } catch {
+      // Ignore storage quota or private-mode access errors
+    }
   }
 }
 
@@ -114,10 +127,12 @@ export function updateCachedGameId(gameId: string): void {
 
 export function clearCachedGameSession(): void {
   if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.removeItem(STORAGE_KEY);
-  } catch {
-    // Ignore storage access errors
+  for (const storage of [window.localStorage, window.sessionStorage]) {
+    try {
+      storage.removeItem(STORAGE_KEY);
+    } catch {
+      // Ignore storage access errors
+    }
   }
 }
 

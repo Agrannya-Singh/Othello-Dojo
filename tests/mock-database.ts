@@ -99,7 +99,12 @@ class InMemoryGamesCollection {
     let rows: Array<Record<string, unknown>> = store.map((d) => ({ ...d }));
 
     for (const stage of pipeline) {
-      if ('$sort' in stage && stage.$sort) {
+      if ('$match' in stage && stage.$match) {
+        const filter = stage.$match as Record<string, unknown>;
+        rows = rows.filter((row) =>
+          Object.entries(filter).every(([k, v]) => row[k] === v)
+        );
+      } else if ('$sort' in stage && stage.$sort) {
         const sortSpec = stage.$sort as Record<string, 1 | -1>;
         const [[field, dir]] = Object.entries(sortSpec);
         rows.sort((a, b) => {

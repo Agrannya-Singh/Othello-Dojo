@@ -1,11 +1,12 @@
 'use client';
 
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import type { Player } from '@/types/othello';
-import type { MoveHistoryItem, SerializedGameDocument } from '@/lib/models';
+import type { GameSummary, MoveHistoryItem, SerializedGameDocument } from '@/lib/models';
 import type { ReconstructedGameState } from '@/lib/game-history';
 import {
   getGameById,
+  listActiveGames,
   createGame,
   addMovesToGame,
   concludeGame,
@@ -45,16 +46,20 @@ export function useSessionRecovery({
 }: UseSessionRecoveryOptions) {
   const [isSavedGamesOpen, setIsSavedGamesOpen] = useState(false);
   const [loadingSavedGame, setLoadingSavedGame] = useState(false);
+  const [activeGames, setActiveGames] = useState<GameSummary[]>([]);
+  const hasAttemptedRecoveryRef = useRef(false);
 
   const {
-    activeGameIdRef,
-    gameSessionRef,
-    boardGenerationRef,
-    concludedGameIdRef,
-    setGameId,
-    enqueueDbOp,
-    syncAbandon,
+    activeGameIdRef, gameSessionRef, boardGenerationRef,
+    concludedGameIdRef, setGameId, enqueueDbOp, syncAbandon,
   } = persistence;
+
+  const refreshActiveGames = useCallback(async () => {
+    const res = await listActiveGames(5);
+    if (res.success) {
+      setActiveGames(res.games);
+    }
+  }, []);
 
   const loadGameById = useCallback(
     async (targetGameId: string) => {
@@ -65,11 +70,7 @@ export function useSessionRecovery({
       try {
         const result = await getGameById(trimmedId);
         if (!result.success) {
-          toast({
-            title: 'Could Not Load Game',
-            description: result.message,
-            variant: 'destructive',
-          });
+          toast({ title: 'Could Not Load Game', description: result.message, variant: 'destructive' });
           return;
         }
 
@@ -80,10 +81,7 @@ export function useSessionRecovery({
 
         gameSessionRef.current += 1;
         boardGenerationRef.current += 1;
-
-        if (shouldAbandon && previousGameId) {
-          syncAbandon(previousGameId);
-        }
+        if (shouldAbandon && previousGameId) syncAbandon(previousGameId);
 
         const reconstructed = applyRestoredSession({
           restoredGameId: loaded._id,
@@ -95,28 +93,28 @@ export function useSessionRecovery({
           status: loaded.status,
         });
         setIsSavedGamesOpen(false);
-
         toast({
           title: reconstructed.isGameOver ? 'Completed Game Loaded' : 'Game Resumed',
           description: `Loaded ${loaded.moveHistory.length} moves from MongoDB.`,
+        });
+      } catch (error) {
+        console.error('Failed to load game:', error);
+        toast({
+          title: 'Load Failed',
+          description: 'Could not reconstruct game state from database.',
+          variant: 'destructive',
         });
       } finally {
         setLoadingSavedGame(false);
       }
     },
-    [
-      activeGameIdRef,
-      applyRestoredSession,
-      boardGenerationRef,
-      gameSessionRef,
-      gameState,
-      syncAbandon,
-      toast,
-    ]
+    [activeGameIdRef, applyRestoredSession, boardGenerationRef, gameSessionRef, gameState, syncAbandon, toast]
   );
 
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined' || hasAttemptedRecoveryRef.current) return;
+    hasAttemptedRecoveryRef.current = true;
+
     const initialGameId = new URLSearchParams(window.location.search).get('gameId');
     if (initialGameId) {
       loadGameById(initialGameId);
@@ -124,7 +122,10 @@ export function useSessionRecovery({
     }
 
     const cached = readCachedGameSession();
-    if (!cached || cached.status !== 'in_progress') return;
+    if (!cached || cached.status !== 'in_progress') {
+      refreshActiveGames();
+      return;
+    }
 
     const mountToken = gameSessionRef.current;
 
@@ -137,6 +138,7 @@ export function useSessionRecovery({
           const plan = reconcileCachedWithDb(cached, dbResult.game);
           if (plan.action === 'clear') {
             clearCachedGameSession();
+            refreshActiveGames();
             return;
           }
 
@@ -181,6 +183,7 @@ export function useSessionRecovery({
 
         if (dbResult.message === 'Game not found.' || dbResult.message === 'Invalid game ID.') {
           clearCachedGameSession();
+          refreshActiveGames();
           return;
         }
 
@@ -233,9 +236,7 @@ export function useSessionRecovery({
         activeGameIdRef.current = created.gameId;
         setGameId(created.gameId);
         if (!reconstructed.isGameOver) updateCachedGameId(created.gameId);
-        if (cached.moveHistory.length > 0) {
-          await addMovesToGame(created.gameId, cached.moveHistory);
-        }
+        if (cached.moveHistory.length > 0) await addMovesToGame(created.gameId, cached.moveHistory);
         if (reconstructed.isGameOver && concludedGameIdRef.current !== created.gameId) {
           concludedGameIdRef.current = created.gameId;
           await concludeGame(created.gameId, {
@@ -259,6 +260,8 @@ export function useSessionRecovery({
     isSavedGamesOpen,
     setIsSavedGamesOpen,
     loadingSavedGame,
+    activeGames,
+    refreshActiveGames,
     loadGameById,
   };
 }

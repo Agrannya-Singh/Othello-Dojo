@@ -13,51 +13,14 @@
  */
 
 import { MongoClient, Db, Collection, ObjectId, type Document } from 'mongodb';
-import { z } from 'zod';
-
-// Environment variable validation schema
-const DatabaseConfigSchema = z.object({
-  MONGODB_URI: z.string().min(1, 'MongoDB URI is required'),
-  MONGODB_DB_NAME: z.string().min(1, 'Database name is required'),
-  MONGODB_MAX_POOL_SIZE: z.string().transform(Number).pipe(z.number().min(1).max(100)).default('10'),
-  MONGODB_MIN_POOL_SIZE: z.string().transform(Number).pipe(z.number().min(0).max(50)).default('1'),
-  MONGODB_MAX_IDLE_TIME_MS: z.string().transform(Number).pipe(z.number().min(1000).max(300000)).default('30000'),
-  MONGODB_CONNECT_TIMEOUT_MS: z.string().transform(Number).pipe(z.number().min(1000).max(60000)).default('10000'),
-  MONGODB_SOCKET_TIMEOUT_MS: z.string().transform(Number).pipe(z.number().min(1000).max(120000)).default('45000'),
-});
-
-// Database configuration type
-type DatabaseConfig = z.infer<typeof DatabaseConfigSchema>;
+import { getDatabaseConfig, type DatabaseConfig } from './database-config';
+import { ensureGameIndexes } from './game-indexes';
 
 // Global variables for connection management
 let client: MongoClient | null = null;
 let db: Db | null = null;
 let isConnecting = false;
 let connectionPromise: Promise<Db> | null = null;
-
-/**
- * Get database configuration from environment variables
- * @returns Validated database configuration
- * @throws Error if required environment variables are missing or invalid
- */
-function getDatabaseConfig(): DatabaseConfig {
-  try {
-    const config = DatabaseConfigSchema.parse({
-      MONGODB_URI: process.env.MONGODB_URI,
-      MONGODB_DB_NAME: process.env.MONGODB_DB_NAME,
-      MONGODB_MAX_POOL_SIZE: process.env.MONGODB_MAX_POOL_SIZE,
-      MONGODB_MIN_POOL_SIZE: process.env.MONGODB_MIN_POOL_SIZE,
-      MONGODB_MAX_IDLE_TIME_MS: process.env.MONGODB_MAX_IDLE_TIME_MS,
-      MONGODB_CONNECT_TIMEOUT_MS: process.env.MONGODB_CONNECT_TIMEOUT_MS,
-      MONGODB_SOCKET_TIMEOUT_MS: process.env.MONGODB_SOCKET_TIMEOUT_MS,
-    });
-    
-    return config;
-  } catch (error) {
-    console.error('Database configuration error:', error);
-    throw new Error('Invalid database configuration. Please check your environment variables.');
-  }
-}
 
 /**
  * Create MongoDB client with optimized connection options
@@ -176,6 +139,9 @@ export async function getDatabase(): Promise<Db> {
  */
 export async function getCollection<T extends Document = Document>(collectionName: string): Promise<Collection<T>> {
   const database = await getDatabase();
+  if (collectionName === 'games') {
+    await ensureGameIndexes(database);
+  }
   return database.collection<T>(collectionName);
 }
 

@@ -90,7 +90,7 @@ export default function Home() {
         <p className="text-muted-foreground mt-2">
           Observe, Learn, and Play against a learning Othello AI.
         </p>
-        <div className="mt-4 flex items-center justify-center gap-4">
+        <div className="mt-4 flex flex-wrap items-center justify-center gap-3">
           <Link
             href="/about"
             className="text-sm text-primary hover:underline flex items-center justify-center gap-1"
@@ -107,6 +107,18 @@ export default function Home() {
             <History className="w-4 h-4" />
             Saved Games
           </Button>
+          {game.gameState === 'menu' && game.activeGames.length > 0 && (
+            <Button
+              size="sm"
+              disabled={game.loadingSavedGame}
+              onClick={async () => {
+                clearAiFeedback();
+                await game.loadGameById(game.activeGames[0]._id);
+              }}
+            >
+              Resume Active Game ({game.activeGames[0].moveCount} moves)
+            </Button>
+          )}
         </div>
       </header>
 

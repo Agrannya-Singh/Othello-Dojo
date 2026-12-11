@@ -3,7 +3,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { History, Loader2, RefreshCw, Play, Eye, AlertCircle } from 'lucide-react';
 import type { GameSummary } from '@/lib/models';
-import { listRecentGames } from '@/app/actions/gameActions';
+import { listActiveGames, listRecentGames } from '@/app/actions/gameActions';
 import {
   Dialog,
   DialogContent,
@@ -43,15 +43,16 @@ export default function SavedGamesDialog({
   loadingGame,
   activeGameId,
 }: SavedGamesDialogProps) {
+  const [filter, setFilter] = useState<'active' | 'all'>('active');
   const [games, setGames] = useState<GameSummary[]>([]);
   const [fetching, setFetching] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [manualGameId, setManualGameId] = useState('');
 
-  const fetchGames = useCallback(async () => {
+  const fetchGames = useCallback(async (mode: 'active' | 'all') => {
     setFetching(true);
     setErrorMessage(null);
-    const result = await listRecentGames(15);
+    const result = mode === 'active' ? await listActiveGames(15) : await listRecentGames(15);
     if (result.success) {
       setGames(result.games);
     } else {
@@ -63,9 +64,9 @@ export default function SavedGamesDialog({
 
   useEffect(() => {
     if (open) {
-      fetchGames();
+      fetchGames(filter);
     }
-  }, [open, fetchGames]);
+  }, [open, filter, fetchGames]);
 
   const handleManualSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -82,9 +83,42 @@ export default function SavedGamesDialog({
             Saved Games (MongoDB)
           </DialogTitle>
           <DialogDescription>
-            Resume an in-progress match or inspect a completed game stored in MongoDB by selecting a session or entering its Game ID.
+            Resume an active in-progress match (indexed by MongoDB) or inspect any saved game by ID.
           </DialogDescription>
         </DialogHeader>
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex gap-1.5">
+            <Button
+              type="button"
+              size="sm"
+              variant={filter === 'active' ? 'default' : 'outline'}
+              onClick={() => setFilter('active')}
+              disabled={fetching || loadingGame}
+            >
+              Active Games
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={filter === 'all' ? 'default' : 'outline'}
+              onClick={() => setFilter('all')}
+              disabled={fetching || loadingGame}
+            >
+              All Recent
+            </Button>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => fetchGames(filter)}
+            disabled={fetching || loadingGame}
+          >
+            <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${fetching ? 'animate-spin' : ''}`} />
+            Refresh
+          </Button>
+        </div>
 
         <form onSubmit={handleManualSubmit} className="flex gap-2">
           <Input
@@ -97,16 +131,6 @@ export default function SavedGamesDialog({
           <Button type="submit" disabled={!manualGameId.trim() || loadingGame}>
             {loadingGame ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Load ID'}
           </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="icon"
-            onClick={fetchGames}
-            disabled={fetching || loadingGame}
-            title="Refresh saved games"
-          >
-            <RefreshCw className={`h-4 w-4 ${fetching ? 'animate-spin' : ''}`} />
-          </Button>
         </form>
 
         {errorMessage && (
@@ -116,7 +140,7 @@ export default function SavedGamesDialog({
           </div>
         )}
 
-        <ScrollArea className="max-h-[50vh] pr-3">
+        <ScrollArea className="max-h-[45vh] pr-3">
           {fetching ? (
             <div className="flex items-center justify-center py-10 text-muted-foreground">
               <Loader2 className="mr-2 h-5 w-5 animate-spin text-primary" />
@@ -124,7 +148,9 @@ export default function SavedGamesDialog({
             </div>
           ) : games.length === 0 && !errorMessage ? (
             <div className="py-10 text-center text-sm text-muted-foreground">
-              No saved games found in MongoDB yet. Start a match to record your first session.
+              {filter === 'active'
+                ? 'No active in-progress games in MongoDB. Switch to "All Recent" or start a new game.'
+                : 'No saved games found in MongoDB yet. Start a match to record your first session.'}
             </div>
           ) : (
             <div className="space-y-2">
