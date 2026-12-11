@@ -1,6 +1,6 @@
 # Othello Dojo
 
-> Full-stack Othello arena — client-side ONNX ResNet inference, Alpha-Beta Minimax, Gemini coaching, online PvP rooms, and crash-proof session recovery.
+> Full-stack Othello arena — client-side ONNX ResNet inference, Alpha-Beta Minimax, Gemini coaching, multi-role P2P rooms, and crash-proof session recovery.
 
 ---
 
@@ -10,7 +10,7 @@
 flowchart LR
   UI["Next.js App Router UI"] -->|"Moves & Undo"| Hooks["Game & Recovery Hooks"]
   Hooks <-->|"Instant Snapshot"| Cache["localStorage + sessionStorage"]
-  Hooks -->|"Level 1-5"| Minimax["TypeScript Alpha-Beta"]
+  Hooks -->|"Levels 1-5"| Minimax["TypeScript Alpha-Beta"]
   Hooks -->|"Level 6"| ONNX["onnxruntime-web WASM"]
   ONNX -->|"Loads"| Weights["othello_model_final.onnx"]
   Hooks <-->|"Server Actions"| Actions["gameActions / roomActions"]
@@ -55,44 +55,73 @@ flowchart TD
   Status -->|"in_progress"| Merge["Sync unsaved cache tail & resume match"]
 ```
 
-- **Dual Storage:** Writes every active turn + `clientId` + recent IDs to both `localStorage` and `sessionStorage` (`src/lib/session-cache.ts`).
+- **Dual Storage:** Persists active game state, `clientId`, and recent match IDs to both `localStorage` and `sessionStorage` (`src/lib/session-cache.ts`).
 - **Ordered Persistence:** `enqueueDbOp` serializes DB calls against a monotonic `gameSessionRef` token (`src/hooks/use-othello-persistence.ts`).
-- **Indexed Queries:** Partial index `idx_active_games_updated_at` filters `{ status: 'in_progress' }` sorted by `updatedAt: -1` (`src/lib/game-indexes.ts`).
+- **Partial & Compound Indexes:** `idx_active_games_updated_at` indexes `{ status: 'in_progress' }` sorted by `updatedAt: -1` (`src/lib/game-indexes.ts`).
 
 ---
 
-## 2. Online PvP Rooms
+## 2. P2P Online Room Modes & Live Sync
+
+```mermaid
+flowchart TD
+  Join["joinOnlineRoom roomId clientId"] --> CheckOwner{"Matches blackClientId or whiteClientId?"}
+  CheckOwner -->|"Black token matches"| BlackSeat["Restore Host / Black Player Mode"]
+  CheckOwner -->|"White token matches"| WhiteSeat["Restore Guest / White Player Mode"]
+  CheckOwner -->|"New clientId"| OpenWhite{"White seat unclaimed?"}
+  OpenWhite -->|"Yes"| ClaimWhite["Atomic claim whiteClientId -> Player Mode"]
+  OpenWhite -->|"No"| OpenBlack{"Black seat unclaimed?"}
+  OpenBlack -->|"Yes"| ClaimBlack["Atomic claim blackClientId -> Player Mode"]
+  OpenBlack -->|"No"| Spectator["Both seats taken -> Read-Only Spectator Mode"]
+```
 
 ```mermaid
 stateDiagram-v2
-  [*] --> HostCreated: createOnlineRoom
-  HostCreated --> BothSeated: joinOnlineRoom claims open seat
-  BothSeated --> BothSeated: submitOnlineMove + 1200ms poll
-  BothSeated --> Reconnected: Same clientId rejoins seat
-  BothSeated --> SpectatorView: 3rd clientId joins read-only
-  BothSeated --> Completed: concludeGame
+  [*] --> HostLobby: createOnlineRoom sets host color
+  HostLobby --> LiveDuel: Opponent opens /?gameId link
+  LiveDuel --> LiveDuel: Optimistic move + 1200ms poll sync
+  LiveDuel --> Reconnecting: Player refreshes or closes tab
+  Reconnecting --> LiveDuel: Same clientId reclaims original seat
+  LiveDuel --> SpectatorFeed: 3rd+ client opens link
+  LiveDuel --> Completed: concludeGame persists winner
+  Completed --> LiveDuel: undoMovesInGame reopens in_progress
 ```
 
 ```mermaid
 sequenceDiagram
-  participant A as Player A Browser
+  participant A as Host Black
   participant S as roomActions Server
-  participant DB as MongoDB
-  participant B as Player B Browser
+  participant DB as MongoDB Rooms
+  participant B as Guest White
+  participant W as Spectator Read-Only
 
   A->>S: createOnlineRoom black clientA
-  S->>DB: Insert game with blackClientId
-  A-->>B: Share URL /?gameId=roomId
+  S->>DB: Insert doc with blackClientId = clientA
+  A-->>B: Share URL /?gameId=roomId via MatchBanner
   B->>S: joinOnlineRoom roomId clientB
-  S->>DB: Atomic claim where whiteJoined != true
-  DB-->>B: Assigned white seat
-  loop Every 1200ms single-flight
+  S->>DB: updateOne whiteJoined != true -> whiteClientId = clientB
+  W->>S: joinOnlineRoom roomId clientW
+  S-->>W: assignedColor = null, click disabled
+
+  par Live 1200ms Single-Flight Polling
     A->>S: pollOnlineRoom roomId
     B->>S: pollOnlineRoom roomId
+    W->>S: pollOnlineRoom roomId
   end
-  B->>S: submitOnlineMove expectedMoveCount
-  S->>DB: Update where moveHistory size matches
+
+  A->>S: submitOnlineMove clientA, count N, moves
+  S->>DB: Verify blackClientId + moveHistory size N
+  DB-->>S: Atomic $push committed
+  Note over B,S: Stale double-submit from B with count N fails matchedCount=0
+  S-->>B: Next poll triggers onRemoteRoomSync & flips board
 ```
+
+| Room Mode | Entry Flow | Seat Assignment | Move Permission |
+| :--- | :--- | :--- | :--- |
+| **Host Mode** | `createOnlineRoom(color, clientId)` | Locks host `clientId` on chosen color | Plays when `currentPlayer === assignedColor` |
+| **Challenger Join** | Opens `/?gameId=<id>` or `MatchBanner` search | Atomic claim on remaining open seat | Plays opposite color; `1200ms` peer polling |
+| **Reconnect Mode** | Reopens same tab / browser (`clientId` preserved) | Re-matches saved `blackClientId` / `whiteClientId` | Resumes exact seat without losing state |
+| **Spectator Mode** | 3rd+ browser opens `/?gameId=<id>` | `assignedColor = null` (`isSpectator = true`) | Live board & move feed, input locked |
 
 ---
 
@@ -126,33 +155,8 @@ flowchart LR
 
 | Engine | Runs On | Path |
 | :--- | :--- | :--- |
-| **Alpha-Beta Minimax (L1–5)** | Client TS | `src/lib/minimax.ts` |
+| **Alpha-Beta Minimax (L1–5)** | Client TypeScript | `src/lib/minimax.ts` |
 | **ResNet-8 CNN V3 (L6)** | Browser WASM (`othello_model_final.onnx`) | `src/lib/cnn-model.ts` |
-| **Gemini Tactical Coach** | Next.js Server Actions | `src/ai/gemini.ts` |
-| **Session Cache & Reconciler** | Client Storage | `src/lib/session-cache.ts` |
-| **Scoped Actions & Indexes** | Node Server Actions | `src/app/actions/`, `src/lib/game-indexes.ts` |
-
----
-
-## Quick Start
-
-```bash
-npm install
-```
-
-Create `.env.local`:
-
-```env
-MONGODB_URI=mongodb+srv://<user>:<password>@<cluster>.mongodb.net/othello_dojo?retryWrites=true&w=majority
-MONGODB_DB_NAME=othello_dojo
-GEMINI_API_KEY=your_gemini_api_key
-```
-
-Run & verify:
-
-```bash
-npm run dev        # http://localhost:9002
-npm test           # Offline unit, recovery, room sync & least-privilege tests
-npm run typecheck  # tsc --noEmit
-npm run build      # Production Next.js + static ONNX asset bundle
-```
+| **Gemini Tactical Coach** | Next.js Server Actions (`@google/genai`) | `src/ai/gemini.ts` |
+| **Session Cache & Reconciler** | Dual Browser Storage | `src/lib/session-cache.ts` |
+| **Scoped Actions & P2P Rooms** | Node Server Actions + MongoDB | `src/app/actions/` |
