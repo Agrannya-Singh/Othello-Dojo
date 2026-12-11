@@ -3,12 +3,12 @@
  * @fileOverview Standard Gemini API integration for analyzing completed Othello games.
  */
 
-import { ai } from '@/ai/gemini';
+import { generateStructuredJson } from '@/ai/gemini';
 import { z } from 'zod';
 import { Type } from '@google/genai';
 
 const AnalyzeGameInputSchema = z.object({
-  moveHistory: z.string().describe("The full move history of the game, in algebraic notation."),
+  moveHistory: z.string().describe('The full move history of the game, in algebraic notation.'),
   winner: z.string().describe("The winner of the game ('black', 'white', or 'draw')."),
   finalScore: z.string().describe("The final score of the game (e.g., 'Black: 35, White: 29')."),
 });
@@ -23,12 +23,13 @@ export type AnalyzeGameOutput = {
 
 export async function analyzeGame(input: AnalyzeGameInput): Promise<AnalyzeGameOutput> {
   try {
+    const validatedInput = AnalyzeGameInputSchema.parse(input);
     const prompt = `You are an expert Othello coach. You will be given the full move history of a game, the winner, and the final score. Your task is to provide a concise and insightful post-game analysis.
 
 Game Details:
-- Move History: ${input.moveHistory}
-- Winner: ${input.winner}
-- Final Score: ${input.finalScore}
+- Move History: ${validatedInput.moveHistory}
+- Winner: ${validatedInput.winner}
+- Final Score: ${validatedInput.finalScore}
 
 Please provide the following analysis:
 1. Opening Summary: Briefly describe the opening strategy of both players.
@@ -36,26 +37,17 @@ Please provide the following analysis:
 3. End-Game Recap: Summarize how the game concluded.
 4. Overall Feedback: Provide key strategic advice for each player.`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.0-flash',
-      contents: prompt,
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            openingSummary: { type: Type.STRING },
-            midGameTurningPoint: { type: Type.STRING },
-            endGameRecap: { type: Type.STRING },
-            overallFeedback: { type: Type.STRING },
-          },
-          required: ['openingSummary', 'midGameTurningPoint', 'endGameRecap', 'overallFeedback'],
-        },
+    const parsed = await generateStructuredJson<Partial<AnalyzeGameOutput>>(prompt, {
+      type: Type.OBJECT,
+      properties: {
+        openingSummary: { type: Type.STRING },
+        midGameTurningPoint: { type: Type.STRING },
+        endGameRecap: { type: Type.STRING },
+        overallFeedback: { type: Type.STRING },
       },
+      required: ['openingSummary', 'midGameTurningPoint', 'endGameRecap', 'overallFeedback'],
     });
 
-    const responseText = response.text || '';
-    const parsed = JSON.parse(responseText);
     return {
       openingSummary: parsed.openingSummary || 'Standard opening play focused on central tile control.',
       midGameTurningPoint: parsed.midGameTurningPoint || 'The mid-game saw pivotal battles for edge stability.',
